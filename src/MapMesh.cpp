@@ -1,6 +1,10 @@
 #include "MapMesh.h"
 
+#include "Arena.h"
 #include "Fog.h"
+#include "Foliage.h"
+#include "GpuTimer.h"
+#include "Reproject.h"
 #include "Settings.h"
 
 #include <d3d11.h>
@@ -8,6 +12,7 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <condition_variable>
+#include <numeric>
 #include <queue>
 #include <span>
 #include <thread>
@@ -26,13 +31,27 @@ namespace MapMesh
             const std::size_t n = std::min<std::size_t>(c.free_idx(), c.capacity());
             return std::span(c.begin(), n);
         }
+
+        // which child a switch shows. By its place in memory: built for SE, AE and VR at once, the library's NiNode leaves its
+        // children out, and NiSwitchNode's own fields after it are then read from the wrong place (half a pointer: every
+        // switched mesh - a nest, a stump, a plant to pick - was left off the map)
+        std::int32_t SwitchIndex(const RE::NiSwitchNode* a_switch)
+        {
+            return *reinterpret_cast<const std::int32_t*>(reinterpret_cast<const std::byte*>(a_switch) + (REL::Module::IsVR() ? 0x154 : 0x12C));
+        }
+
         constexpr float       kRoadsEvery = 1.0f / 3.0f;     // seconds: the loaded cells' road triangles are looked at this often
         constexpr double      kWorkMs = 0.4;                 // main thread: what gathering the map may take in a frame (ms)
-        constexpr std::size_t kUploadBytes = 6u << 20;       // render thread: geometry sent to the GPU in one frame at most
-        constexpr std::size_t kKeptTriangles = 8'000'000;    // placed on the map at most: what is loaded always, what was left behind until this
+        constexpr double      kRefsMs = 0.12;                // ...of it always left for the references, however long the rest took
+        constexpr float       kLeaveAfter = 5.0f;            // seconds a cell the game let go stays on the map (one gone back to is not taken anew)...
+        constexpr float       kLeaveAtMost = 20.0f;          // ...and this long while its distant land is not in yet
         constexpr std::size_t kModelBytes = 512u << 20;      // GPU memory the models no longer placed may keep (the longest unused go first)
         constexpr float       kCellSize = 4096.0f;           // an exterior cell
+        constexpr float       kLeafRadius = 25.0f;           // plants smaller than this are left off
+        constexpr float       kCrownRadius = 260.0f;         // leaves reaching this far are a tree's, less a bush's
         constexpr float       kTinyRadius = 20.0f;           // meshes smaller than this (bound radius) are left off the map
+
+        bool allShown = false;  // main thread: small things, small plants and loose items too (Look::highQuality, as the map was last read)
 
         // what a mesh is drawn as (the shader's b1)
         enum Kind : int
@@ -40,10 +59,20 @@ namespace MapMesh
             kObjects = 0,  // buildings, rocks, furniture...
             kLand = 1,     // the landscape
             kWater = 2,    // lakes, rivers, the sea
+            kTrees = 3,    // crowns, simplified (Foliage)
+            kPlants = 4,   // bushes, ferns, flowers, the same way
+            kGrass = 5,    // tufts on the ground
             kKinds
         };
 
         // decoded triangles: x, y, z a vertex, 3 indices a triangle, the box they fill
+        // a distant block of objects: the triangles of what stands in one cell (its indices lie together)
+        struct CellRange
+        {
+            std::int32_t  x = 0, y = 0;
+            std::uint32_t start = 0, count = 0;
+        };
+
         struct Geometry
         {
             std::vector<float>         verts;
@@ -51,6 +80,10 @@ namespace MapMesh
             float                      minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX, minZ = FLT_MAX, maxZ = -FLT_MAX;
             std::size_t                triangles = 0;
             bool                       swapped = false;  // read in the other format than its flag says
+            std::uint32_t              split = 0;        // grass: its first indices are for a near view, the rest for a far one
+            std::vector<CellRange>     ranges;           // a distant block of objects, cell by cell
+            std::vector<std::uint32_t> empty;            // landscape: the cells (CellKey) that have none (Prune)
+            std::unordered_map<std::uint32_t, float> low;  // ...and how low it lies in the others
         };
 
         // ---- what the map holds. A model is one mesh's geometry in its own space, shared by every reference showing it
@@ -69,14 +102,18 @@ namespace MapMesh
             std::uint64_t key = 0;
             int           kind = kObjects;
             int           state = kDecoding;
+            std::uint32_t split = 0;      // grass (Geometry::split)
+            std::int8_t   material = -1;  // MaterialOf its texture (-1: not looked at yet)
+            std::uint32_t bone = 0;       // a skinned mesh: the bone it is placed by (SkinPlace)
             Geometry      geo;            // until it is on the GPU
             std::size_t   triangles = 0;
             std::size_t   bytes = 0;      // on the GPU
-            ID3D11Buffer* vb = nullptr;
-            ID3D11Buffer* ib = nullptr;
+            Arena::Place  up;             // where on the GPU (nowhere: not up yet)
             std::vector<std::uint32_t> placed;  // the slots of its instances (the pictures draw a model's together)
             std::uint64_t lastUsed = 0;   // the sweep pass it was last placed or let go in
-            float         extent[6]{};    // the detailed log: its geometry as decoded (min x y z, max x y z), and in which format
+            std::uint32_t chosen = 0, start = 0;  // the picture being put together: how many of it, from where
+            std::vector<CellRange> ranges;  // Geometry::ranges
+            float         extent[6]{};    // its geometry as decoded (min x y z, max x y z): its true bound (SetBall); in which format
             bool          swapped = false;
             std::string   from;           // ...from which mesh
         };
@@ -90,8 +127,8 @@ namespace MapMesh
             RE::FormID    space = 0;
             std::size_t   triangles = 0;  // the shape's count (the model's may not be known yet)
             float         shownAt = 0.0f; // Now() it first went on a picture (0: not yet): it fades in from there
-            std::uint64_t lastSeen = 0;   // the sweep pass it was last found loaded in
             std::uint32_t serial = 0;     // which use of its slot this is (a handle names slot and serial)
+            std::uint8_t  tint = 0;       // a crown's or a bush's: 1 snowy, 2 autumn, 3 dead; a thing's: its material (MaterialOf)
             bool          baked = false;  // its model read back from the GPU in world space (moved: taken again)
         };
 
@@ -139,15 +176,31 @@ namespace MapMesh
             RE::NiBound                   bound;
             std::uint32_t                 stride = 0, vertexCount = 0, triangleCount = 0;
             bool                          full = false;
+            int                           kind = kObjects;
+            float                         distance = 0.0f;
             BufferRef                     vb;
             BufferRef                     ib;
             std::vector<std::uint16_t>    rawIndices;  // the shape's own copy when there (taken now: it may go)
+            std::shared_ptr<const Foliage::Ground> ground;  // a landscape block: where grass grows on it...
+            std::uint64_t                 grass = 0;        // ...and the model its tufts go into (0: none)
+            bool distantPart = false;
         };
 
         std::mutex                                                 meshLock;  // models' state, instances, GPU jobs (the render thread reads back, uploads, draws)
         std::unordered_map<std::uint64_t, std::unique_ptr<Model>> models;     // added and removed on the main thread only
         std::vector<Instance>                                      instances(1);  // by slot (0: none), a free one without a model; added and removed on the main thread only
         std::vector<std::uint32_t>                                 freeSlots;
+        // what a picture asks of every instance first, packed together (thousands of them looked at a picture): its bound,
+        // by the instance's slot
+        struct Ball
+        {
+            float         x = 0.0f, y = 0.0f, z = 0.0f, r = -1.0f;  // r < 0: a free slot
+            RE::FormID    space = 0;
+            std::uint32_t kind = 0;         // Kind
+            bool          distant = false;  // the game's distant land or water
+        };
+        std::vector<Ball>                                          balls(1);
+        std::deque<std::uint64_t>                                  toUpload;  // models decoded, waiting to go up to the GPU (under meshLock)
         std::uint32_t                                              instanceSerial = 0;
 
         // an instance by its handle (slot and serial): nullptr once it is gone (its slot may hold another by then)
@@ -166,12 +219,24 @@ namespace MapMesh
             ID3D11Buffer* vbCopy = nullptr;
             ID3D11Buffer* ibCopy = nullptr;
         };
-        std::vector<InFlight>                                      inFlight;
+        std::deque<InFlight>                                       inFlight;
         std::vector<RE::NiPointer<RE::BSTriShape>>                 graveyard;  // shapes done with, released on the main thread
-        std::vector<IUnknown*>                                     releaseQueue;
+        Arena                                                      arena;  // the models on the GPU (under meshLock)
         std::uint64_t                                              pass = 1;   // the sweep's passes over the loaded references
         std::uint64_t                                              gpuSerial = 0;
         float                                                      sinceRoads = kRoadsEvery;
+        // the time one part of the work took, added up (the render thread's too)
+        struct Part
+        {
+            std::atomic<std::int64_t> us = 0, maxUs = 0;
+
+            void Add(std::int64_t a_us)
+            {
+                us += a_us;
+                for (auto was = maxUs.load(); a_us > was && !maxUs.compare_exchange_weak(was, a_us);) {}
+            }
+        };
+        constexpr std::size_t kParts = static_cast<std::size_t>(Task::kTasks);
         // the detailed log's numbers (main thread; the render thread's are atomics)
         struct Perf
         {
@@ -180,8 +245,16 @@ namespace MapMesh
             double                    mainMs = 0.0, mainMax = 0.0;  // the minimap's whole update a frame, the gathering in it
             double                    workMs = 0.0, workMax = 0.0;
             int                       refs = 0, models = 0, passes = 0;  // references taken again, models made, sweeps done
+            int                       left = 0;                          // references let go with their cells
             std::atomic<int>          renders = 0, redraws = 0, uploads = 0;
             std::atomic<std::int64_t> renderUs = 0, renderMaxUs = 0;
+            std::atomic<std::int64_t> drawUs = 0, drawMaxUs = 0;           // drawing the minimap (CPU)
+            std::atomic<std::int64_t> gpuUs = 0, gpuMaxUs = 0;             // the GPU drawing its pictures
+            std::atomic<int>          gpuPictures = 0;                     // ...as many of them measured
+            std::atomic<std::int64_t> gpuSpriteUs = 0, gpuSpriteMaxUs = 0; // ...and the icons, the frame, the text
+            std::atomic<std::int64_t> chooseUs = 0;                        // of the pictures' CPU time: which meshes are on them
+            std::atomic<std::size_t>  drawCalls = 0;
+            Part                      parts[kParts];
             bool                      environment = false;  // logged once
         } perf;
         std::atomic<std::size_t>                                   gpuRead = 0, gpuFailed = 0;
@@ -195,9 +268,20 @@ namespace MapMesh
             double                                updateMs = 0.0, updateMax = 0.0, workMs = 0.0, workMax = 0.0;
             int                                   refs = 0, models = 0, passes = 0;
             std::atomic<int>                      redraws = 0, reused = 0, uploads = 0;
-            std::atomic<std::int64_t>             renderUs = 0, renderMaxUs = 0;
+            std::atomic<std::int64_t>             renderUs = 0, renderMaxUs = 0, drawUs = 0, drawMaxUs = 0, gpuUs = 0, gpuMaxUs = 0;
+            std::atomic<int>                      gpuPictures = 0;
+            std::atomic<std::int64_t>             gpuSpriteUs = 0, gpuSpriteMaxUs = 0;
+            Part                                  parts[kParts];
             std::atomic<std::size_t>              drawnInstances = 0, drawnTriangles = 0, drawCalls = 0;
         } live;
+        std::atomic_bool gpuTimed = false;  // the GPU's clock read at least once
+
+        void Raise(std::atomic<std::int64_t>& a_max, std::int64_t a_value)
+        {
+            for (auto most = a_max.load(); a_value > most && !a_max.compare_exchange_weak(most, a_value);) {
+            }
+        }
+
         std::mutex statsLock;
         Stats      liveStats;
 
@@ -295,6 +379,99 @@ namespace MapMesh
             constexpr std::array<std::string_view, 14> kWords{ "root", "leaf", "leaves", "moss", "ivy", "vines", "branch", "canopy", "needle", "fern",
                 "grass", "hanging", "foliage", "shrub" };
             return std::ranges::any_of(kWords, has) ? 1 : 0;
+        }
+
+        std::string Lower(std::string_view a_s)
+        {
+            std::string out(a_s);
+            std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return out;
+        }
+
+        const char* ModelOf(RE::TESObjectREFR* a_owner);
+
+        // an alpha-tested shape: 0 no foliage; -1 foliage left off (hanging roots, moss and ivy, the distant billboards, tiny
+        // things); kTrees, kPlants: drawn as a simple shape made from it
+        int LeafKind(RE::TESObjectREFR* a_owner, const RE::NiAVObject* a_shape, const RE::BSShaderProperty* a_shader)
+        {
+            const int look = PlantLook(a_shape, a_shader);
+            if (look < 0) {
+                return 0;
+            }
+            const bool grows = IsFoliage(a_owner, a_shader);
+            if (look == 0 && !grows) {
+                return 0;
+            }
+            const float radius = a_shape->worldBound.radius;
+            if (!a_owner || !grows || radius < (allShown ? kLeafRadius * 0.3f : kLeafRadius)) {
+                return -1;
+            }
+            const auto words = Lower(a_shape->name.c_str()) + ' ' + DiffuseOf(a_shader) + ' ' + Lower(ModelOf(a_owner) ? ModelOf(a_owner) : "");
+            for (const std::string_view word : { "moss", "ivy", "vines", "hanging", "root" }) {
+                if (words.contains(word)) {
+                    return -1;
+                }
+            }
+            return radius > kCrownRadius ? kTrees : kPlants;
+        }
+
+        std::uint8_t LeafTint(RE::TESObjectREFR* a_owner, const RE::BSShaderProperty* a_shader)
+        {
+            const auto words = DiffuseOf(a_shader) + ' ' + Lower(ModelOf(a_owner) ? ModelOf(a_owner) : "");
+            const auto has = [&](std::initializer_list<std::string_view> a_words) { return std::ranges::any_of(a_words, [&](auto a_w) { return words.contains(a_w); }); };
+            return has({ "snow", "frost" }) ? 1 : has({ "aspen", "autumn", "fallforest" }) ? 2 : has({ "dead", "burnt", "dry" }) ? 3 : 0;
+        }
+
+        // what a thing is made of, by its texture's name: what tells a wooden wall from a stone one where all else is one colour
+        enum Material : std::int8_t
+        {
+            kPlain = 0,
+            kWood = 1,
+            kRoof = 2,
+            kMetal = 3,
+            kStone = 4,
+            kRock = 5,
+            kEarth = 6,
+            kCloth = 7,
+            kSnow = 8,
+            kBark = 9
+        };
+
+        std::int8_t MaterialOf(const RE::BSShaderProperty* a_shader)
+        {
+            const auto path = DiffuseOf(a_shader);
+            const auto slash = path.find_last_of("\\/");
+            const auto file = std::string_view(path).substr(slash == std::string::npos ? 0 : slash + 1);
+            const auto has = [&](std::initializer_list<std::string_view> a_words) { return std::ranges::any_of(a_words, [&](auto a_w) { return file.contains(a_w); }); };
+            if (has({ "snow", "icicle", "glacier", "iceberg", "ice0", "ice." })) {
+                return kSnow;
+            }
+            if (has({ "bark", "trunk", "stump" })) {
+                return kBark;
+            }
+            if (has({ "roof", "thatch", "shingle", "slate", "hay", "straw" })) {
+                return kRoof;
+            }
+            if (has({ "iron", "metal", "steel", "bronze", "copper", "gold", "silver", "dwemer", "dwarven", "chain", "anvil" })) {
+                return kMetal;
+            }
+            if (has({ "banner", "tapestry", "cloth", "fabric", "rug", "carpet", "tent", "leather", "fur", "linen", "curtain" })) {
+                return kCloth;
+            }
+            if (has({ "wood", "plank", "siding", "beam", "timber", "lumber", "logs", "logdetail", "barrel", "crate", "lattice", "door", "fence", "table", "chair", "bench", "chest", "shelf", "boat",
+                    "ship", "cart", "bridge", "post", "stall" })) {
+                return kWood;
+            }
+            if (has({ "dirt", "mud", "moss", "grass", "root", "field", "soil", "sand" })) {
+                return kEarth;
+            }
+            if (has({ "stone", "brick", "tile", "marble", "cobble", "wall", "floor", "road", "pave", "pillar", "column", "colm", "arch", "stucco", "plaster", "mortar" })) {
+                return kStone;
+            }
+            if (has({ "rock", "mountain", "cliff", "boulder", "slab", "cave" }) || path.contains("landscape\\mountains")) {
+                return kRock;
+            }
+            return path.contains("architecture") || path.contains("dungeons") ? kStone : kPlain;
         }
 
         // ---- the mesh filter: Data/SKSE/Plugins/DetailedMiniMap/MeshFilter.json - two lists of words looked for in a
@@ -502,6 +679,48 @@ namespace MapMesh
             return geom && netimmerse_cast<RE::BSWaterShaderProperty*>(geom->GetGeometryRuntimeData().shaderProperty.get());
         }
 
+        // a skinned mesh (a pine that sways, a banner): its vertices hang on the skin, all parts sharing one buffer
+        const RE::BSGraphics::TriShape* SkinBuffer(const RE::NiSkinInstance* a_skin)
+        {
+            const auto parts = a_skin ? a_skin->skinPartition.get() : nullptr;
+            if (!parts || parts->numPartitions == 0 || parts->numPartitions > 256 || !parts->partitions.data()) {
+                return nullptr;
+            }
+            return parts->partitions[0].buffData;
+        }
+
+        bool HasSkin(const RE::NiSkinInstance* a_skin)
+        {
+            const auto buffer = SkinBuffer(a_skin);
+            const auto data = a_skin ? a_skin->skinData.get() : nullptr;
+            return buffer && (buffer->rawVertexData || buffer->vertexBuffer) && data && data->GetBoneCount() > 0 && data->GetBoneCount() < 1024 && data->GetBoneDataAddress(0) &&
+                   (a_skin->boneWorldTransforms || a_skin->bones);
+        }
+
+        // where a skinned mesh stands: as if it hung on one of its bones, stiff (at rest every bone says the same)
+        bool SkinPlace(const RE::NiSkinInstance* a_skin, std::uint32_t a_bone, RE::NiTransform& a_out)
+        {
+            if (!HasSkin(a_skin) || a_bone >= a_skin->skinData->GetBoneCount()) {
+                return false;
+            }
+            const RE::NiTransform* bone = a_skin->boneWorldTransforms ? a_skin->boneWorldTransforms[a_bone] : nullptr;
+            if (!bone && a_skin->bones && a_skin->bones[a_bone]) {
+                bone = &a_skin->bones[a_bone]->world;
+            }
+            if (!bone) {
+                return false;
+            }
+            a_out = *bone * a_skin->skinData->GetBoneDataSkinToBone(a_bone);
+            return true;
+        }
+
+        RE::NiTransform PlaceOf(RE::BSTriShape* a_shape, std::uint32_t a_bone)
+        {
+            RE::NiTransform out;
+            const auto      skin = a_shape->GetGeometryRuntimeData().skinInstance.get();
+            return skin && SkinPlace(skin, a_bone, out) ? out : a_shape->world;
+        }
+
         bool Hidden(RE::NiAVObject* a_obj)
         {
             if (!a_obj->GetFlags().any(RE::NiAVObject::Flag::kHidden)) {
@@ -542,7 +761,7 @@ namespace MapMesh
                 }
                 // loose items and whatever the game made at runtime (dropped things, arrows, spawned clutter): noise
                 // on a map, and they come and go - a cell holding them would be rebuilt again and again
-                if (ref->IsDynamicForm() || (base && IsLooseItem(base))) {
+                if (ref->IsDynamicForm() || (base && !allShown && IsLooseItem(base))) {
                     ++collectStats.items;
                     Trace(a_obj, a_depth, std::format("an item or made at runtime ({:08X})", ref->GetFormID()));
                     return;
@@ -565,7 +784,7 @@ namespace MapMesh
                 // decode into garbage - huge sheets
                 const auto  switchNode = netimmerse_cast<RE::NiSwitchNode*>(node);
                 const auto& children = Kids(node);
-                Trace(a_obj, a_depth, std::format("{} children{}", children.size(), switchNode ? std::format(", a switch on {}", switchNode->index) : ""));
+                Trace(a_obj, a_depth, std::format("{} children{}", children.size(), switchNode ? std::format(", a switch on {}", SwitchIndex(switchNode)) : ""));
                 // every slot of the array: its size() counts the children only, and empty slots may lie before them (a
                 // mesh edited in NifSkope: the rest were never looked at)
                 std::int32_t slot = -1;
@@ -574,7 +793,7 @@ namespace MapMesh
                     if (!child) {
                         continue;
                     }
-                    if (switchNode && slot != switchNode->index) {
+                    if (switchNode && slot != SwitchIndex(switchNode)) {
                         ++collectStats.hidden;
                         continue;
                     }
@@ -596,9 +815,9 @@ namespace MapMesh
                 return;
             }
             const auto& rd = geom->GetGeometryRuntimeData();
-            if (rd.skinInstance || !rd.rendererData || !rd.shaderProperty) {
+            if (!rd.shaderProperty || (rd.skinInstance ? !HasSkin(rd.skinInstance.get()) : !rd.rendererData)) {
                 ++collectStats.shader;
-                Trace(a_obj, a_depth, "skinned, or no data or shader");
+                Trace(a_obj, a_depth, "no data or shader");
                 return;
             }
             // the filter's words first: left off, or kept whatever the rules below say
@@ -616,13 +835,16 @@ namespace MapMesh
                 Trace(a_obj, a_depth, "a rule (effect shader, see-through, refraction, decal)");
                 return;
             }
-            // trees, bushes, grass: a canopy over the ground; and plant cards on anything else (roots hanging off a rock
+            // trees, bushes: their cards as a simple shape (KindOf says which); plant cards on anything else (roots hanging off a rock
             // or a ground chunk, moss, ivy) by the shape's own texture or name. Bark stays, on a tree too
             if (!kept && !water && Rule("foliage") && rd.alphaProperty && rd.alphaProperty->GetAlphaTesting()) {
-                const int look = PlantLook(a_obj, rd.shaderProperty.get());
-                if (look > 0 || (look == 0 && IsFoliage(a_owner, rd.shaderProperty.get()))) {
+                if (const int leaf = LeafKind(a_owner, a_obj, rd.shaderProperty.get()); leaf < 0) {
                     ++collectStats.foliage;
-                    Trace(a_obj, a_depth, std::format("foliage ({}, texture '{}')", look > 0 ? "its look" : "its owner", DiffuseOf(rd.shaderProperty.get())));
+                    Trace(a_obj, a_depth, std::format("foliage (texture '{}')", DiffuseOf(rd.shaderProperty.get())));
+                    return;
+                } else if (leaf > 0) {
+                    Trace(a_obj, a_depth, std::format("foliage, as a simple shape (texture '{}')", DiffuseOf(rd.shaderProperty.get())));
+                    a_out.push_back(tri);
                     return;
                 }
             }
@@ -632,7 +854,7 @@ namespace MapMesh
             const auto  whole = a_owner ? a_owner->Get3D() : nullptr;
             const float wholeRadius = whole ? whole->worldBound.radius : 0.0f;
             const bool  partOfMore = wholeRadius >= kTinyRadius * 2.0f && a_obj->worldBound.radius >= wholeRadius * 0.2f;
-            if (!kept && !water && Rule("tiny") && a_obj->worldBound.radius < kTinyRadius && !partOfMore) {
+            if (!kept && !water && !allShown && Rule("tiny") && a_obj->worldBound.radius < kTinyRadius && !partOfMore) {
                 ++collectStats.tiny;
                 Trace(a_obj, a_depth, "tiny");
                 return;
@@ -695,13 +917,13 @@ namespace MapMesh
 
         // the decoded vertices put into the world must fill the mesh's own world bound: that checks the format and
         // the transform at once
-        Fit Measure(const std::uint8_t* a_data, std::uint32_t a_stride, std::uint32_t a_count, bool a_full, const RE::NiTransform& a_world, const RE::NiBound& a_bound)
+        Fit Measure(const std::uint8_t* a_data, std::uint32_t a_stride, std::uint32_t a_count, bool a_full, const RE::NiTransform& a_world, const RE::NiBound& a_bound, std::uint32_t a_most = 65536)
         {
             if (a_bound.radius <= 0.0f) {
                 return { 1.0f, 1.0f, 1.0f };  // nothing to check against
             }
             const float   r = a_bound.radius * 1.05f + 4.0f;
-            const auto    step = std::max<std::uint32_t>(1, a_count / 65536);  // all of them: the farthest one says how far they reach
+            const auto    step = std::max<std::uint32_t>(1, a_count / a_most);  // all of them: the farthest one says how far they reach
             std::uint32_t total = 0, inside = 0;
             float         reach = 0.0f;
             RE::NiPoint3  lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
@@ -724,6 +946,8 @@ namespace MapMesh
 
         std::atomic<int> failLogs = 0;  // details of meshes that do not decode, the first few of a session
         thread_local int rejectedIndex = 0, rejectedEdge = 0;  // triangles the last Decode on this thread threw away (bad index / too long)
+        std::atomic<int> grassy = 0, bare = 0, groundless = 0, unGrassed = 0;  // landscape blocks: with grass made, with none, their cell's land not to be had, no grass in its textures (for the log)
+        int skinLogs = 0;  // skinned meshes that fit none of their bones (for the log)
         int readLogs = 0;  // details of GPU reads, the first few of a session
         int flatLandLogs = 0;  // placeholder land blocks left out (for the log)
         std::atomic<int> formatSwapped = 0;  // meshes whose vertex format flag was wrong (for the log)
@@ -829,6 +1053,15 @@ namespace MapMesh
             if (const auto rule = Filtered(OwnerOf(a_shape), a_shape); rule && rule->water) {  // "+word = water" (a waterfall's mesh)
                 return kWater;
             }
+            const auto& rd = a_shape->GetGeometryRuntimeData();
+            if (shader && rd.alphaProperty && rd.alphaProperty->GetAlphaTesting() && Rule("foliage")) {
+                const auto owner = OwnerOf(a_shape);
+                if (const auto rule = Filtered(owner, a_shape); !rule || !rule->keep) {
+                    if (const int leaf = LeafKind(owner, a_shape, shader); leaf > 0) {
+                        return leaf;
+                    }
+                }
+            }
             return IsLand(a_shape) ? kLand : kObjects;
         }
 
@@ -893,6 +1126,14 @@ namespace MapMesh
             RE::NiBound                   bound;
             float                         distance = 0.0f;
             std::uint64_t                 generation = 0;
+            // read back from the GPU: the data is the job's own, and the model comes out in world space
+            bool                          read = false;
+            int                           kind = kObjects;
+            std::vector<std::uint8_t>     ownData;
+            std::vector<std::uint16_t>    ownIndices;  // (or a skin's parts, put together: indices is null then)
+            std::shared_ptr<const Foliage::Ground> ground;
+            std::uint64_t                 grass = 0;
+            bool distantPart = false;  // the game's distant objects
         };
         struct Decoded
         {
@@ -901,6 +1142,9 @@ namespace MapMesh
             Geometry                      geo;
             bool                          ok = false;
             std::uint64_t                 generation = 0;
+            bool                          read = false;
+            std::uint64_t                 grass = 0;  // the model of the tufts on it...
+            Geometry                      tufts;
         };
         struct Nearer
         {
@@ -912,6 +1156,230 @@ namespace MapMesh
         std::vector<Decoded>                                                workDone;
         std::uint64_t                                                       workGeneration = 1;  // everything dropped: what was under way is thrown away
 
+        // the worker: a mesh read back from the GPU
+        bool DecodeRead(const char* a_name, const DecodeJob& a_job, Geometry& a_geo)
+        {
+            bool       ok = Decode(a_name, a_job.ownData.data(), a_job.stride, a_job.vertexCount, a_job.full, a_job.ownIndices.data(), a_job.triangleCount, a_job.world, a_job.bound, a_geo, true, false);
+            const bool huge = ok && (a_geo.maxX - a_geo.minX > 3000.0f || a_geo.maxY - a_geo.minY > 3000.0f);  // bigger than a land block
+            if (readLogs < 10 || (huge && readLogs < 60)) {
+                ++readLogs;
+                const auto& b = a_job.bound;
+                logger::info("map 3d: GPU read '{}': {} verts, {} tris, stride {} -> {} -> {} triangles kept ({} bad index, {} too long); bound r {:.0f} at ({:.0f} {:.0f} {:.0f}), "
+                             "mesh x {:.0f}..{:.0f} y {:.0f}..{:.0f}",
+                    a_name, a_job.vertexCount, a_job.triangleCount, a_job.stride, ok ? "decoded" : "NOT decoded", a_geo.triangles, rejectedIndex, rejectedEdge, b.radius, b.center.x,
+                    b.center.y, b.center.z, a_geo.minX, a_geo.maxX, a_geo.minY, a_geo.maxY);
+            }
+            // a cell without landscape data gets a perfectly flat block at the world's default height: a placeholder nobody
+            // walks on, a huge empty sheet on the map
+            const bool placeholder = ok && a_job.kind == kLand && a_geo.maxZ - a_geo.minZ < 1.0f;
+            if (placeholder && flatLandLogs < 20) {
+                ++flatLandLogs;
+                logger::info("map 3d: flat placeholder land '{}' at z {:.0f}, x {:.0f}..{:.0f} y {:.0f}..{:.0f} - left out", a_name, a_geo.minZ, a_geo.minX, a_geo.maxX, a_geo.minY,
+                    a_geo.maxY);
+            }
+            return ok && !placeholder;
+        }
+
+        // the box round a mesh made here
+        void Finish(Foliage::Mesh&& a_mesh, Geometry& a_out)
+        {
+            a_out = {};
+            a_out.verts = std::move(a_mesh.verts);
+            a_out.indices = std::move(a_mesh.indices);
+            a_out.triangles = a_out.indices.size() / 3;
+            for (std::size_t i = 0; i + 2 < a_out.verts.size(); i += 3) {
+                a_out.minX = std::min(a_out.minX, a_out.verts[i]);
+                a_out.maxX = std::max(a_out.maxX, a_out.verts[i]);
+                a_out.minY = std::min(a_out.minY, a_out.verts[i + 1]);
+                a_out.maxY = std::max(a_out.maxY, a_out.verts[i + 1]);
+                a_out.minZ = std::min(a_out.minZ, a_out.verts[i + 2]);
+                a_out.maxZ = std::max(a_out.maxZ, a_out.verts[i + 2]);
+            }
+        }
+
+        constexpr std::uint32_t CellKey(std::int32_t a_x, std::int32_t a_y) { return static_cast<std::uint32_t>(a_x & 0xFFFF) << 16 | static_cast<std::uint32_t>(a_y & 0xFFFF); }
+
+        // the landscape (in the world) without what is none: where nobody made any, the game has it lie at its default height, far
+        // under everything (about -27000) - round a city's own world a pit with walls thousands of units high. The walls go too:
+        // land made by hand climbs 8 to 1 along the grid (next to nothing in the game is steeper than 14), they 17 to 1 and more
+        // What is left of such a cell in the distant land at another height (Markarth: -17136, -19368) is a flat sheet by itself
+        void Prune(Geometry& a_geo)
+        {
+            constexpr float kNowhere = -20000.0f, kSteep = 14.0f, kWall = 3000.0f;
+            using Corners = std::array<const float*, 3>;
+            const auto corners = [&](std::size_t a_t) {
+                Corners v;
+                for (int k = 0; k < 3; ++k) {
+                    v[k] = &a_geo.verts[static_cast<std::size_t>(a_geo.indices[a_t + k]) * 3];
+                }
+                return v;
+            };
+            const auto bottom = [](const Corners& a_v) { return std::min({ a_v[0][2], a_v[1][2], a_v[2][2] }); };
+            const auto top = [](const Corners& a_v) { return std::max({ a_v[0][2], a_v[1][2], a_v[2][2] }); };
+            const auto cell = [](float a_v) { return static_cast<std::int32_t>(std::floor(a_v / 4096.0f)); };
+            const auto cellOf = [&](const Corners& a_v) { return CellKey(cell((a_v[0][0] + a_v[1][0] + a_v[2][0]) / 3.0f), cell((a_v[0][1] + a_v[1][1] + a_v[2][1]) / 3.0f)); };
+            // the cells whose middle it covers, and the one it lies in: nothing there
+            const auto none = [&](const Corners& a_v) {
+                const auto side = [](const float* a_a, const float* a_b, float a_x, float a_y) { return (a_b[0] - a_a[0]) * (a_y - a_a[1]) - (a_b[1] - a_a[1]) * (a_x - a_a[0]); };
+                a_geo.empty.push_back(cellOf(a_v));
+                for (int y = cell(std::min({ a_v[0][1], a_v[1][1], a_v[2][1] })); y <= cell(std::max({ a_v[0][1], a_v[1][1], a_v[2][1] })); ++y) {
+                    for (int x = cell(std::min({ a_v[0][0], a_v[1][0], a_v[2][0] })); x <= cell(std::max({ a_v[0][0], a_v[1][0], a_v[2][0] })); ++x) {
+                        const float mx = (static_cast<float>(x) + 0.5f) * 4096.0f, my = (static_cast<float>(y) + 0.5f) * 4096.0f;
+                        const float a = side(a_v[0], a_v[1], mx, my), b = side(a_v[1], a_v[2], mx, my), c = side(a_v[2], a_v[0], mx, my);
+                        if ((a >= 0.0f && b >= 0.0f && c >= 0.0f) || (a <= 0.0f && b <= 0.0f && c <= 0.0f)) {
+                            a_geo.empty.push_back(CellKey(x, y));
+                        }
+                    }
+                }
+            };
+            std::vector<std::size_t> kept;  // triangles, by their first index
+            kept.reserve(a_geo.indices.size() / 3);
+            for (std::size_t t = 0; t + 2 < a_geo.indices.size(); t += 3) {
+                const auto v = corners(t);
+                if (bottom(v) < kNowhere) {
+                    if (top(v) < kNowhere) {
+                        none(v);
+                    }
+                    continue;
+                }
+                if (top(v) - bottom(v) > kWall) {
+                    const float ax = v[1][0] - v[0][0], ay = v[1][1] - v[0][1], az = v[1][2] - v[0][2], bx = v[2][0] - v[0][0], by = v[2][1] - v[0][1], bz = v[2][2] - v[0][2];
+                    if (std::hypot(ay * bz - az * by, az * bx - ax * bz) > kSteep * std::abs(ax * by - ay * bx)) {
+                        continue;
+                    }
+                }
+                kept.push_back(t);
+            }
+            const bool cut = kept.size() * 3 < a_geo.indices.size();
+            if (cut) {
+                // what still hangs together; a flat sheet far below the biggest piece goes
+                std::vector<std::uint32_t> root(a_geo.verts.size() / 3);
+                std::iota(root.begin(), root.end(), 0u);
+                const auto find = [&](std::uint32_t a_v) {
+                    while (root[a_v] != a_v) {
+                        a_v = root[a_v] = root[root[a_v]];
+                    }
+                    return a_v;
+                };
+                for (const auto t : kept) {
+                    const auto a = find(a_geo.indices[t]);
+                    root[find(a_geo.indices[t + 1])] = a;
+                    root[find(a_geo.indices[t + 2])] = a;
+                }
+                struct Piece
+                {
+                    std::size_t count = 0;
+                    float       low = FLT_MAX, high = -FLT_MAX;
+                };
+                std::unordered_map<std::uint32_t, Piece> pieces;
+                for (const auto t : kept) {
+                    const auto v = corners(t);
+                    auto&      piece = pieces[find(a_geo.indices[t])];
+                    ++piece.count;
+                    piece.low = std::min(piece.low, bottom(v));
+                    piece.high = std::max(piece.high, top(v));
+                }
+                Piece land;  // the biggest that is not flat
+                for (const auto& [at, piece] : pieces) {
+                    if (piece.high - piece.low >= 1.0f && piece.count > land.count) {
+                        land = piece;
+                    }
+                }
+                std::erase_if(kept, [&](std::size_t a_t) {
+                    const auto& piece = pieces[find(a_geo.indices[a_t])];
+                    if (piece.high - piece.low >= 1.0f || (land.count > 0 && piece.high > land.low - kWall)) {
+                        return false;
+                    }
+                    none(corners(a_t));
+                    return true;
+                });
+            }
+            std::vector<std::uint32_t> indices;
+            Geometry                   out;
+            indices.reserve(kept.size() * 3);
+            for (const auto t : kept) {
+                const auto v = corners(t);
+                auto&      lowest = a_geo.low.try_emplace(cellOf(v), bottom(v)).first->second;
+                lowest = std::min(lowest, bottom(v));
+                for (int k = 0; k < 3; ++k) {
+                    indices.push_back(a_geo.indices[t + k]);
+                    out.minX = std::min(out.minX, v[k][0]), out.maxX = std::max(out.maxX, v[k][0]);
+                    out.minY = std::min(out.minY, v[k][1]), out.maxY = std::max(out.maxY, v[k][1]);
+                    out.minZ = std::min(out.minZ, v[k][2]), out.maxZ = std::max(out.maxZ, v[k][2]);
+                }
+            }
+            if (!cut) {
+                return;
+            }
+            std::ranges::sort(a_geo.empty);
+            a_geo.empty.erase(std::ranges::unique(a_geo.empty).begin(), a_geo.empty.end());
+            a_geo.indices = std::move(indices);
+            a_geo.triangles = a_geo.indices.size() / 3;
+            a_geo.minX = out.minX, a_geo.minY = out.minY, a_geo.minZ = out.minZ;
+            a_geo.maxX = out.maxX, a_geo.maxY = out.maxY, a_geo.maxZ = out.maxZ;
+        }
+
+        // a distant block of objects sorted by the cell each thing in it stands in (its middle): where a cell's own things are
+        // in, its distant ones go whole, as in the game - a cliff reaching in from the next cell is not cut off at the border.
+        // A thing: triangles hanging together (the block has them all in one mesh)
+        template <class ToWorld>
+        void SortByCell(Geometry& a_geo, ToWorld&& a_toWorld)
+        {
+            const std::size_t        count = a_geo.verts.size() / 3;
+            std::vector<RE::NiPoint3> at(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                at[i] = a_toWorld(RE::NiPoint3{ a_geo.verts[i * 3], a_geo.verts[i * 3 + 1], a_geo.verts[i * 3 + 2] });
+            }
+            std::vector<std::uint32_t> root(count);
+            std::iota(root.begin(), root.end(), 0u);
+            const auto find = [&](std::uint32_t a_v) {
+                while (root[a_v] != a_v) {
+                    a_v = root[a_v] = root[root[a_v]];
+                }
+                return a_v;
+            };
+            // vertices at one place are one (split for their texture or their normal)
+            std::unordered_map<std::uint64_t, std::uint32_t> places;
+            places.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto part = [](float a_v) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::llround(a_v / 2.0f)) & 0x1FFFFF); };
+                const auto [it, fresh] = places.try_emplace(part(at[i].x) << 42 | part(at[i].y) << 21 | part(at[i].z), i);
+                if (!fresh) {
+                    root[find(i)] = find(it->second);
+                }
+            }
+            for (std::size_t t = 0; t + 2 < a_geo.indices.size(); t += 3) {
+                const auto a = find(a_geo.indices[t]);
+                root[find(a_geo.indices[t + 1])] = a;
+                root[find(a_geo.indices[t + 2])] = find(a);
+            }
+            struct Box
+            {
+                float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
+            };
+            std::vector<Box> boxes(count);
+            for (const auto i : a_geo.indices) {
+                auto& b = boxes[find(i)];
+                b.x0 = std::min(b.x0, at[i].x), b.x1 = std::max(b.x1, at[i].x);
+                b.y0 = std::min(b.y0, at[i].y), b.y1 = std::max(b.y1, at[i].y);
+            }
+            std::map<std::pair<std::int32_t, std::int32_t>, std::vector<std::uint32_t>> cells;
+            for (std::size_t t = 0; t + 2 < a_geo.indices.size(); t += 3) {
+                const auto& b = boxes[find(a_geo.indices[t])];
+                auto&       cell = cells[{ static_cast<std::int32_t>(std::floor((b.x0 + b.x1) * 0.5f / 4096.0f)), static_cast<std::int32_t>(std::floor((b.y0 + b.y1) * 0.5f / 4096.0f)) }];
+                cell.insert(cell.end(), { a_geo.indices[t], a_geo.indices[t + 1], a_geo.indices[t + 2] });
+            }
+            a_geo.indices.clear();
+            for (const auto& [cell, list] : cells) {
+                a_geo.ranges.push_back({ cell.first, cell.second, static_cast<std::uint32_t>(a_geo.indices.size()), static_cast<std::uint32_t>(list.size()) });
+                a_geo.indices.insert(a_geo.indices.end(), list.begin(), list.end());
+            }
+        }
+
+        std::unordered_set<std::uint64_t> emptyCells;  // under meshLock: the space << 32 | CellKey of cells with no landscape (Prune)
+        std::unordered_map<std::uint64_t, float> landLow;  // ...and, of those with any, the lowest point of it (the distant land's and their own)
+        void                              SetBall(std::uint32_t a_slot);
+
         void DecodeWorker()
         {
             for (;;) {
@@ -919,16 +1387,43 @@ namespace MapMesh
                 {
                     std::unique_lock guard(workLock);
                     workWake.wait(guard, [] { return !workQueue.empty(); });
-                    job = workQueue.top();
+                    job = std::move(const_cast<DecodeJob&>(workQueue.top()));  // off the queue at once (its distance stays: the order holds)
                     workQueue.pop();
                     if (job.generation != workGeneration) {
-                        workDone.push_back({ job.key, std::move(job.keep), {}, false, job.generation });  // let go on the main thread
+                        workDone.push_back({ job.key, std::move(job.keep), {}, false, job.generation, job.read, job.grass, {} });  // let go on the main thread
                         continue;
                     }
                 }
-                Decoded out{ job.key, std::move(job.keep), {}, false, job.generation };
-                out.ok = Decode(out.keep ? out.keep->name.c_str() : "", job.data, job.stride, job.vertexCount, job.full, job.indices, job.triangleCount, job.world, job.bound,
-                    out.geo, false, true);
+                Decoded    out{ job.key, std::move(job.keep), {}, false, job.generation, job.read, job.grass, {} };
+                const auto name = out.keep ? out.keep->name.c_str() : "";
+                if (job.read) {
+                    out.ok = DecodeRead(name, job, out.geo);
+                } else {
+                    out.ok = Decode(name, job.data, job.stride, job.vertexCount, job.full, job.indices ? job.indices : job.ownIndices.data(), job.triangleCount, job.world, job.bound, out.geo, false, true);
+                }
+                if (out.ok && (job.kind == kTrees || job.kind == kPlants)) {
+                    // up in the space the vertices are in
+                    const auto&   m = job.world.rotate.entry[2];
+                    const float   up[3]{ job.read ? 0.0f : m[0], job.read ? 0.0f : m[1], job.read ? 1.0f : m[2] };
+                    Foliage::Mesh simple;
+                    out.ok = Foliage::Hull(out.geo.verts, out.geo.indices, up, job.kind == kTrees ? 6 : 3, simple);
+                    Finish(std::move(simple), out.geo);
+                }
+                if (job.kind == kLand && !out.ok && out.geo.maxX > out.geo.minX && out.geo.maxZ - out.geo.minZ < 1.0f) {
+                    // a cell without landscape: the flat placeholder the game puts there (DecodeRead), at whatever height
+                    out.geo.empty.push_back(CellKey(static_cast<std::int32_t>(std::floor(job.bound.center.x / 4096.0f)), static_cast<std::int32_t>(std::floor(job.bound.center.y / 4096.0f))));
+                } else if (out.ok && job.kind == kLand) {
+                    Prune(out.geo);
+                } else if (out.ok && job.distantPart && job.kind == kObjects) {
+                    SortByCell(out.geo, [&](const RE::NiPoint3& a_p) { return job.read ? a_p : job.world * a_p; });
+                }
+                if (out.ok && job.grass && job.ground) {
+                    Foliage::Mesh tufts;
+                    const auto split = Foliage::Tufts(out.geo.verts, out.geo.indices, *job.ground, tufts);
+                    Finish(std::move(tufts), out.tufts);
+                    out.tufts.split = static_cast<std::uint32_t>(split);
+                    ++(out.tufts.triangles > 0 ? grassy : bare);
+                }
                 std::scoped_lock guard(workLock);
                 workDone.push_back(std::move(out));
             }
@@ -940,34 +1435,75 @@ namespace MapMesh
             std::call_once(once, [] { std::thread(DecodeWorker).detach(); });
         }
 
-        // main thread: the decoded models in
-        void TakeDecoded()
+        // the decoded models in. Main thread, or (a_drawing) the render thread, meshLock held: the shapes are then let go on
+        // the main thread later
+        void TakeDecoded(bool a_drawing = false)
         {
             std::vector<Decoded> done;
+            std::uint64_t        generation = 0;
             {
                 std::scoped_lock guard(workLock);
                 done.swap(workDone);
+                generation = workGeneration;
             }
             if (done.empty()) {
                 return;
             }
-            std::scoped_lock guard(meshLock);
+            std::unique_lock guard(meshLock, std::defer_lock);
+            if (!a_drawing) {
+                guard.lock();
+            }
             for (auto& d : done) {
+                if (d.read && d.generation == generation) {
+                    ++(d.ok && d.geo.triangles > 0 ? gpuRead : gpuFailed);
+                }
+                if (const auto g = d.grass && d.generation == generation ? models.find(d.grass) : models.end(); g != models.end() && g->second->state == kDecoding) {
+                    auto& m = *g->second;
+                    m.state = d.tufts.triangles > 0 ? kReady : kFailed;  // none grow here
+                    if (m.state == kReady) {
+                        m.split = d.tufts.split;
+                        m.geo = std::move(d.tufts);
+                        m.triangles = m.geo.triangles;
+                        toUpload.push_back(d.grass);
+                    }
+                }
                 const auto it = models.find(d.key);
-                if (d.generation != workGeneration || it == models.end() || it->second->state != kDecoding) {
+                if (d.generation != generation || it == models.end() || it->second->state != kDecoding) {
                     continue;  // dropped meanwhile
                 }
                 auto& m = *it->second;
+                for (const auto cell : d.geo.empty) {
+                    emptyCells.insert(static_cast<std::uint64_t>(mapSpace) << 32 | cell);
+                }
+                for (const auto& [cell, z] : d.geo.low) {
+                    auto& lowest = landLow.try_emplace(static_cast<std::uint64_t>(mapSpace) << 32 | cell, z).first->second;
+                    lowest = std::min(lowest, z);
+                }
                 if (d.ok && d.geo.triangles > 0) {
                     m.extent[0] = d.geo.minX, m.extent[1] = d.geo.minY, m.extent[2] = d.geo.minZ;
                     m.extent[3] = d.geo.maxX, m.extent[4] = d.geo.maxY, m.extent[5] = d.geo.maxZ;
                     m.swapped = d.geo.swapped;
+                    m.ranges = std::move(d.geo.ranges);
                     m.from = d.keep ? d.keep->name.c_str() : "";
                     m.geo = std::move(d.geo);
                     m.triangles = m.geo.triangles;
                     m.state = kReady;
+                    toUpload.push_back(d.key);
+                    for (const auto slot : m.placed) {
+                        SetBall(slot);
+                    }
                 } else {
                     m.state = kFailed;
+                    static int logs = 0;
+                    if (Settings::Map().debugLog && logs < 30) {
+                        ++logs;
+                        logger::info("map 3d: '{}' (kind {}) left out: {}", d.keep ? d.keep->name.c_str() : "", m.kind, !d.geo.empty.empty() ? "a cell the game has no landscape for" : d.ok ? "no triangles" : "its data made no sense, or too little of it for a shape");
+                    }
+                }
+            }
+            if (a_drawing) {
+                for (auto& d : done) {
+                    graveyard.push_back(std::move(d.keep));
                 }
             }
             ++geometryVersion;
@@ -980,10 +1516,159 @@ namespace MapMesh
             bool   world = false;  // read back from the GPU: already in world space
         };
 
+        // main thread, under meshLock: a skinned mesh's model, as it is at rest, in its skin's space
+        Placed SkinModel(RE::BSTriShape* a_shape, int a_kind, float a_distance)
+        {
+            const auto skin = a_shape->GetGeometryRuntimeData().skinInstance.get();
+            const auto buffer = HasSkin(skin) ? SkinBuffer(skin) : nullptr;
+            if (!buffer) {
+                return {};
+            }
+            const auto& parts = *skin->skinPartition;
+            const auto  desc = std::bit_cast<std::uint64_t>(buffer->vertexDesc) ? buffer->vertexDesc : parts.partitions[0].vertexDesc;
+            const auto  stride = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(desc) & 0xF) * 4;
+            std::uint32_t triangles = 0;
+            bool          shared = true;
+            for (std::uint32_t i = 0; i < parts.numPartitions; ++i) {
+                const auto b = parts.partitions[i].buffData;
+                shared = shared && b && b->vertexBuffer == buffer->vertexBuffer && b->rawVertexData == buffer->rawVertexData;
+            }
+            const std::uint32_t used = shared ? parts.numPartitions : 1;
+            const std::uint32_t vertices = shared && parts.vertexCount ? parts.vertexCount : parts.partitions[0].vertices;
+            for (std::uint32_t i = 0; i < used; ++i) {
+                triangles += parts.partitions[i].triangles;
+            }
+            if (stride < 12 || vertices < 3 || vertices > 65536 || triangles == 0 || triangles > 500'000) {
+                return {};
+            }
+            std::uint64_t h = Mix(std::hash<std::string_view>{}(a_shape->name.c_str()) ^ vertices);
+            h = Mix(Mix(Mix(h ^ triangles) ^ std::bit_cast<std::uint64_t>(desc)) ^ static_cast<std::uint64_t>(a_kind + 100));
+            if (buffer->rawVertexData) {
+                for (std::uint32_t v = 0; v < vertices; v += std::max<std::uint32_t>(1, vertices / 16)) {
+                    std::uint64_t word = 0;
+                    std::memcpy(&word, buffer->rawVertexData + static_cast<std::size_t>(v) * stride, 8);
+                    h = Mix(h ^ word);
+                }
+                if (const auto it = models.find(h | 1); it != models.end()) {
+                    return { it->second.get(), false };
+                }
+            }
+            std::vector<std::uint16_t> indices;
+            indices.reserve(static_cast<std::size_t>(triangles) * 3);
+            for (std::uint32_t i = 0; i < used; ++i) {
+                const auto& p = parts.partitions[i];
+                const auto  from = p.buffData && p.buffData->rawIndexData ? p.buffData->rawIndexData : p.triList;
+                if (from) {
+                    indices.insert(indices.end(), from, from + static_cast<std::size_t>(p.triangles) * 3);
+                }
+            }
+            triangles = static_cast<std::uint32_t>(indices.size() / 3);
+            if (triangles == 0) {
+                return {};
+            }
+            auto m = std::make_unique<Model>();
+            m->kind = a_kind;
+            m->triangles = triangles;
+            ++perf.models;
+            ++live.models;
+            if (!buffer->rawVertexData) {
+                // read back from the GPU, in world space
+                GpuJob job;
+                if (!SkinPlace(skin, 0, job.world)) {
+                    return {};
+                }
+                m->key = job.key = (Mix(++gpuSerial) << 1) | 2;
+                job.keep.reset(a_shape);
+                job.bound = a_shape->worldBound;
+                job.bound.radius = job.bound.radius * 1.2f + 20.0f;  // its bones' bound: a rough one
+                job.stride = stride;
+                job.vertexCount = vertices;
+                job.triangleCount = triangles;
+                job.full = desc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC);
+                job.kind = a_kind;
+                job.distance = a_distance;
+                job.vb = BufferRef(reinterpret_cast<ID3D11Buffer*>(buffer->vertexBuffer));
+                job.rawIndices = std::move(indices);
+                jobs.push_back(std::move(job));
+                const auto key = m->key;
+                return { models.emplace(key, std::move(m)).first->second.get(), true };
+            }
+            // which way its numbers are written, and which bone puts it where the game says it stands
+            DecodeJob job;
+            bool      found = false;
+            const std::uint32_t step = std::max<std::uint32_t>(1, vertices / 512);
+            for (std::uint32_t bone = 0; bone < std::min<std::uint32_t>(skin->skinData->GetBoneCount(), 6) && !found; ++bone) {
+                RE::NiTransform world;
+                if (!SkinPlace(skin, bone, world)) {
+                    continue;
+                }
+                for (const bool full : { true, false }) {
+                    const auto&   b = a_shape->worldBound;
+                    std::uint32_t total = 0, inside = 0;
+                    RE::NiPoint3  lo{ FLT_MAX, FLT_MAX, FLT_MAX }, hi{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
+                    for (std::uint32_t v = 0; v < vertices; v += step) {
+                        const auto p = world * ReadPosition(buffer->rawVertexData + static_cast<std::size_t>(v) * stride, full);
+                        ++total;
+                        if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && p.GetDistance(b.center) <= b.radius * 1.3f + 30.0f) {
+                            ++inside;
+                            lo = { std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z) };
+                            hi = { std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z) };
+                        }
+                    }
+                    if (inside < total * 9 / 10 || std::max({ hi.x - lo.x, hi.y - lo.y, hi.z - lo.z }) < b.radius * 0.3f) {
+                        continue;
+                    }
+                    // the true bound: what Decode checks the vertices against
+                    job.bound.center = (lo + hi) * 0.5f;
+                    job.bound.radius = 0.0f;
+                    for (std::uint32_t v = 0; v < vertices; ++v) {
+                        const auto d = (world * ReadPosition(buffer->rawVertexData + static_cast<std::size_t>(v) * stride, full)).GetDistance(job.bound.center);
+                        if (d <= b.radius * 3.0f) {
+                            job.bound.radius = std::max(job.bound.radius, d);
+                        }
+                    }
+                    job.full = full;
+                    job.world = world;
+                    m->bone = bone;
+                    found = true;
+                    break;
+                }
+            }
+            m->key = job.key = h | 1;
+            if (!found) {
+                m->state = kFailed;  // remembered: not looked at again each time
+                if (Settings::Map().debugLog && skinLogs < 20) {
+                    ++skinLogs;
+                    logger::info("map 3d: skinned '{}' ({} verts, {} tris, stride {}, {} bones) fits its bound by none of its bones - left out", a_shape->name.c_str(), vertices, triangles,
+                        stride, skin->skinData->GetBoneCount());
+                }
+                return { models.emplace(m->key, std::move(m)).first->second.get(), false };
+            }
+            job.keep.reset(a_shape);
+            job.data = buffer->rawVertexData;
+            job.stride = stride;
+            job.vertexCount = vertices;
+            job.triangleCount = triangles;
+            job.kind = a_kind;
+            job.distance = a_distance;
+            job.ownIndices = std::move(indices);
+            {
+                std::scoped_lock guard(workLock);
+                job.generation = workGeneration;
+                workQueue.push(std::move(job));
+            }
+            workWake.notify_one();
+            const auto key = m->key;
+            return { models.emplace(key, std::move(m)).first->second.get(), false };
+        }
+
         // main thread, under meshLock
-        Placed ModelFor(RE::BSTriShape* a_shape, int a_kind, float a_distance)
+        Placed ModelFor(RE::BSTriShape* a_shape, int a_kind, float a_distance, bool a_far = false)
         {
             const auto& rd = a_shape->GetGeometryRuntimeData();
+            if (rd.skinInstance) {
+                return SkinModel(a_shape, a_kind, a_distance);
+            }
             const auto  data = rd.rendererData;
             const auto& counts = a_shape->GetTrishapeRuntimeData();
             const auto  stride = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(rd.vertexDesc) & 0xF) * 4;
@@ -994,13 +1679,16 @@ namespace MapMesh
             const bool full = rd.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_FULLPREC);
             // its copy in memory: decoded on the worker into a shared model - checked here first (cheap), data that
             // fits its bound neither way is read back from the GPU instead
-            if (!noCounts && a_kind == kObjects && data->rawVertexData && data->rawIndexData) {
+            if (!noCounts && (a_kind == kObjects || a_kind == kTrees || a_kind == kPlants) && data->rawVertexData && data->rawIndexData) {
                 const auto key = ModelKey(a_shape, a_kind);
                 if (const auto it = models.find(key); it != models.end()) {
                     return { it->second.get(), false };
                 }
-                if (Measure(data->rawVertexData, stride, counts.vertexCount, full, a_shape->world, a_shape->worldBound).Good() ||
-                    Measure(data->rawVertexData, stride, counts.vertexCount, !full, a_shape->world, a_shape->worldBound).Good()) {
+                // some of its vertices first (a big mesh whole takes a good part of a millisecond), all only when those do not say
+                const auto fits = [&](bool a_full, std::uint32_t a_most) {
+                    return Measure(data->rawVertexData, stride, counts.vertexCount, a_full, a_shape->world, a_shape->worldBound, a_most).Good();
+                };
+                if (fits(full, 512) || fits(!full, 512) || (counts.vertexCount > 512 && (fits(full, 65536) || fits(!full, 65536)))) {
                     auto m = std::make_unique<Model>();
                     m->key = key;
                     m->kind = a_kind;
@@ -1016,7 +1704,9 @@ namespace MapMesh
                     job.full = full;
                     job.world = a_shape->world;
                     job.bound = a_shape->worldBound;
+                    job.kind = a_kind;
                     job.distance = a_distance;
+            job.distantPart = a_far;
                     {
                         std::scoped_lock guard(workLock);
                         job.generation = workGeneration;
@@ -1045,6 +1735,9 @@ namespace MapMesh
             job.vertexCount = counts.vertexCount;
             job.triangleCount = counts.triangleCount;
             job.full = full;
+            job.kind = a_kind;
+            job.distance = a_distance;
+            job.distantPart = a_far;
             job.vb = BufferRef(reinterpret_cast<ID3D11Buffer*>(data->vertexBuffer));
             if (!noCounts && data->rawIndexData) {
                 job.rawIndices.assign(data->rawIndexData, data->rawIndexData + static_cast<std::size_t>(counts.triangleCount) * 3);
@@ -1058,6 +1751,9 @@ namespace MapMesh
             return { models.emplace(key, std::move(m)).first->second.get(), true };
         }
 
+        constexpr RE::FormID kLodLandOwner = 0xFE7FFF01;  // (kLodLand below)
+        std::uint64_t Put(Instance a_in);
+
         // main thread, under meshLock: a shape's model placed
         std::uint64_t Place(const Placed& a_p, RE::BSTriShape* a_shape, RE::FormID a_owner, RE::FormID a_space)
         {
@@ -1068,7 +1764,7 @@ namespace MapMesh
             if (a_p.world) {
                 in.row[0][0] = in.row[1][1] = in.row[2][2] = 1.0f;
             } else {
-                const auto& t = a_shape->world;
+                const auto t = PlaceOf(a_shape, a_p.model->bone);
                 for (int i = 0; i < 3; ++i) {
                     for (int j = 0; j < 3; ++j) {
                         in.row[i][j] = t.rotate.entry[i][j] * t.scale;
@@ -1087,8 +1783,26 @@ namespace MapMesh
             in.box[5] = b.center.z + b.radius;
             in.owner = a_owner;
             in.space = a_space;
-            in.triangles = a_shape->GetTrishapeRuntimeData().triangleCount;
-            in.lastSeen = pass;
+            in.triangles = a_p.model->triangles;
+            if (a_p.model->kind == kTrees || a_p.model->kind == kPlants) {
+                in.tint = LeafTint(OwnerOf(a_shape), a_shape->GetGeometryRuntimeData().shaderProperty.get());
+            } else if (a_p.model->kind == kObjects) {
+                if (a_owner == kLodLandOwner) {
+                    in.tint = kRock;  // far off: mountains nearly all of it (and their textures one big sheet)
+                } else {
+                    if (a_p.model->material < 0) {
+                        a_p.model->material = MaterialOf(a_shape->GetGeometryRuntimeData().shaderProperty.get());
+                    }
+                    in.tint = static_cast<std::uint8_t>(a_p.model->material);
+                }
+            }
+            return Put(in);
+        }
+
+        // main thread, under meshLock: an instance onto the map
+        std::uint64_t Put(Instance a_in)
+        {
+            auto& in = a_in;
             in.serial = ++instanceSerial;
             std::uint32_t slot;
             if (freeSlots.empty()) {
@@ -1099,7 +1813,11 @@ namespace MapMesh
                 freeSlots.pop_back();
                 instances[slot] = in;
             }
-            a_p.model->placed.push_back(slot);
+            SetBall(slot);
+            in.model->placed.push_back(slot);
+            if (in.model->state == kReady && !in.model->up) {
+                toUpload.push_back(in.model->key);  // decoded once, but nothing showed it then
+            }
             return (static_cast<std::uint64_t>(in.serial) << 32) | slot;
         }
 
@@ -1118,13 +1836,14 @@ namespace MapMesh
             }
             in->model->lastUsed = pass;
             *in = {};
+            SetBall(slot);
             freeSlots.push_back(slot);
         }
 
         // under meshLock: a model the pictures can draw now (or never will: nothing to wait for)
         bool Drawable(const Model* a_m)
         {
-            return a_m->state == kFailed || a_m->vb != nullptr;
+            return a_m->state == kFailed || a_m->up;
         }
 
         // a placed thing taken again (a reference's 3D loaded anew, a landscape block swapped) that was on the map
@@ -1160,7 +1879,7 @@ namespace MapMesh
             }
             if (const auto node = a_obj->AsNode()) {
                 if (const auto sw = netimmerse_cast<RE::NiSwitchNode*>(node)) {
-                    h = Mix(h ^ static_cast<std::uint64_t>(sw->index + 7));
+                    h = Mix(h ^ static_cast<std::uint64_t>(SwitchIndex(sw) + 7));
                 }
                 for (const auto& child : Kids(node)) {
                     h = Mix(h + TreeHash(child.get(), a_depth + 1));
@@ -1178,7 +1897,7 @@ namespace MapMesh
                 return true;
             }
             const auto base = a_ref->GetBaseObject();
-            return !base || base->IsMarker() || IsLooseItem(base) || IsBackdrop(ModelOf(a_ref) ? ModelOf(a_ref) : "");
+            return !base || base->IsMarker() || (!allShown && IsLooseItem(base)) || IsBackdrop(ModelOf(a_ref) ? ModelOf(a_ref) : "");
         }
 
         struct RefRec
@@ -1189,6 +1908,7 @@ namespace MapMesh
             std::vector<std::uint64_t> leaving;  // the instances it had, on the map until the new ones can be drawn
             std::vector<RE::BSTriShape*> shapes;  // placed[i] came from shapes[i] (alive while the tree hashes the same)
             std::vector<RE::NiTransform> worlds;  // ...where it was then
+            RE::FormID                   square = 0;  // outside: the cell it stands in (ExteriorId), by its place - a persistent one's too
         };
         std::unordered_map<RE::FormID, RefRec> refRecs;   // main thread
         std::unordered_set<RE::FormID>         refsLeaving; // ...those with old instances still up
@@ -1212,6 +1932,14 @@ namespace MapMesh
             refsLeaving.erase(a_id);
             ++geometryVersion;
         }
+
+        // main thread: the detailed log's own work inside the gathering, kept out of what the map takes
+        double asideMs = 0.0;
+        struct Aside
+        {
+            std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+            ~Aside() { asideMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); }
+        };
 
         // the detailed log: for a reference not all of whose meshes made it onto the map (or a big one: a building), once
         // per model - what each mesh is and why it was left out
@@ -1318,27 +2046,26 @@ namespace MapMesh
         }
 
         // under meshLock: the instances of a reference whose tree is unchanged follow its shapes where they moved - its
-        // place written anew, nothing taken again (false: one baked in world space moved, it is taken again)
+        // place written anew, nothing taken again (false: one baked in world space moved, or one is gone: it is taken again)
         bool Follow(RefRec& a_rec, bool& a_moved)
         {
             for (std::size_t k = 0; k < a_rec.placed.size(); ++k) {
                 const auto in = InstanceAt(a_rec.placed[k]);
                 if (!in) {
-                    continue;
+                    return false;  // gone from the map by some other way: taken again, never left missing
                 }
-                in->lastSeen = pass;
                 if (k >= a_rec.shapes.size()) {
                     continue;
                 }
-                const auto  shape = a_rec.shapes[k];
-                const auto& t = shape->world;
-                if (!Moved(a_rec.worlds[k], t)) {
+                const auto shape = a_rec.shapes[k];
+                if (!Moved(a_rec.worlds[k], shape->world)) {
                     continue;
                 }
                 if (in->baked) {
                     return false;
                 }
-                a_rec.worlds[k] = t;
+                a_rec.worlds[k] = shape->world;
+                const auto t = PlaceOf(shape, in->model->bone);
                 for (int i = 0; i < 3; ++i) {
                     for (int j = 0; j < 3; ++j) {
                         in->row[i][j] = t.rotate.entry[i][j] * t.scale;
@@ -1354,13 +2081,14 @@ namespace MapMesh
                 in->box[3] = b.center.x + b.radius;
                 in->box[4] = b.center.y + b.radius;
                 in->box[5] = b.center.z + b.radius;
+                SetBall(static_cast<std::uint32_t>(a_rec.placed[k] & 0xFFFFFFFF));
                 a_moved = true;
             }
             return true;
         }
 
         // main thread: a reference looked at - taken again when its 3D changed, moved along when it moved, let go when
-        // it is switched off; its 3D merely unloaded (left behind) it stays on the map. True: something changed
+        // it is switched off; its 3D merely unloaded it stays until its cell leaves the map (LeaveCells). True: something changed
         bool TakeRef(RE::TESObjectREFR* a_ref, RE::FormID a_space, const RE::NiPoint3& a_player)
         {
             const auto id = a_ref->GetFormID();
@@ -1419,10 +2147,13 @@ namespace MapMesh
                 }
             }
             if (Settings::Map().debugLog) {
+                const Aside aside;
                 Diagnose(a_ref, root, shapes.size(), placed.size(), left);
             }
             r.root = root;
             r.hash = hash;
+            const auto at = a_ref->GetPosition();
+            r.square = ExteriorId(static_cast<std::int32_t>(std::floor(at.x / kCellSize)), static_cast<std::int32_t>(std::floor(at.y / kCellSize)));
             r.placed = std::move(placed);
             r.shapes = std::move(from);
             r.worlds = std::move(worlds);
@@ -1438,7 +2169,41 @@ namespace MapMesh
         // the game's distant land and water (its LOD, what it draws past the loaded cells): a stand-in ground under what is
         // seen far off - big rocks and buildings load in further than the cells round them. Drawn where no cell's own
         // landscape is yet; that one fades in over it as its cell comes
-        constexpr RE::FormID kLodLand = 0xFE7FFF01, kLodWater = 0xFE7FFF02;  // their owners (no form has these)
+        constexpr RE::FormID kLodLand = kLodLandOwner, kLodWater = 0xFE7FFF02;  // their owners (no form has these)
+        // the water of the loaded cells, all of it as one: every plane the game's water system holds. Not by cell: it puts
+        // planes in, joins them and swaps them for others at its own time, with no word to the cell they lie in
+        constexpr RE::FormID kOwnWater = 0xFE7FFF03;
+        constexpr RE::FormID kLodTrees = 0xFE7FFF04;  // the game's distant trees, a model a block
+
+        void SetBall(std::uint32_t a_slot)
+        {
+            if (balls.size() < instances.size()) {
+                balls.resize(instances.size());
+            }
+            const auto& in = instances[a_slot];
+            auto&       b = balls[a_slot];
+            if (!in.model) {
+                b = {};
+                return;
+            }
+            b = { (in.box[0] + in.box[3]) * 0.5f, (in.box[1] + in.box[4]) * 0.5f, (in.box[2] + in.box[5]) * 0.5f, std::max((in.box[3] - in.box[0]) * 0.5f, 0.0f), in.space,
+                static_cast<std::uint32_t>(in.model->kind), in.owner == kLodLand || in.owner == kLodWater || in.owner == kLodTrees };
+            // read: round what it really is, not the bound its shape had when it came in (the game may not have worked it out
+            // by then - a roof was gone from the picture while part of it still lay there)
+            if (const auto& e = in.model->extent; in.model->state == kReady && e[3] > e[0]) {
+                const float mid[3]{ (e[0] + e[3]) * 0.5f, (e[1] + e[4]) * 0.5f, (e[2] + e[5]) * 0.5f };
+                const auto  at = [&](int a_i) { return in.row[a_i][0] * mid[0] + in.row[a_i][1] * mid[1] + in.row[a_i][2] * mid[2] + in.row[a_i][3]; };
+                const Ball  was = b;
+                b.x = at(0), b.y = at(1), b.z = at(2);
+                b.r = std::hypot(e[3] - e[0], e[4] - e[1], e[5] - e[2]) * 0.5f * std::hypot(in.row[0][0], in.row[1][0], in.row[2][0]);
+                static int logs = 0;
+                if (const float off = std::hypot(b.x - was.x, b.y - was.y, b.z - was.z); off > was.r + b.r * 0.2f && logs < 20 && Settings::Map().debugLog) {
+                    ++logs;
+                    logger::info("map 3d: '{}' of {:08X}: the game's bound (r {:.0f} at {:.0f} {:.0f} {:.0f}) is not where it lies (r {:.0f} at {:.0f} {:.0f} {:.0f})", in.model->from, in.owner, was.r, was.x, was.y, was.z,
+                        b.r, b.x, b.y, b.z);
+                }
+            }
+        }
 
         struct LooseRec
         {
@@ -1467,7 +2232,7 @@ namespace MapMesh
             std::int32_t slot = -1;  // every slot (see Collect)
             for (const auto& child : children) {
                 ++slot;
-                if (child && (!sw || slot == sw->index)) {
+                if (child && (!sw || slot == SwitchIndex(sw))) {
                     CollectLoose(child.get(), a_out, a_depth + 1);
                 }
             }
@@ -1484,7 +2249,7 @@ namespace MapMesh
             }
             if (const auto node = a_obj->AsNode()) {
                 if (const auto sw = netimmerse_cast<RE::NiSwitchNode*>(node)) {
-                    h = Mix(h ^ static_cast<std::uint64_t>(sw->index + 7));
+                    h = Mix(h ^ static_cast<std::uint64_t>(SwitchIndex(sw) + 7));
                 }
                 for (const auto& child : Kids(node)) {
                     h = Mix(h + LooseHash(child.get(), a_depth + 1));
@@ -1497,6 +2262,13 @@ namespace MapMesh
         std::uint64_t PartKey(RE::BSTriShape* a_shape)
         {
             const auto& c = a_shape->worldBound.center;
+            if (IsWaterShape(a_shape)) {
+                // the planes are all alike: told apart by their height and size too
+                const auto tall = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::floor(c.z / 4.0f)));
+                const auto wide = static_cast<std::uint32_t>(a_shape->worldBound.radius / 16.0f);
+                return Mix(Mix(ShapeHash(a_shape) ^ Mix(static_cast<std::uint64_t>(tall) << 32 | wide)) ^
+                           Mix(static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(c.x / 64.0f))) * 31 + static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(c.y / 64.0f)))));
+            }
             return Mix(ShapeHash(a_shape) ^ Mix(static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(c.x / 64.0f))) * 31 +
                                                 static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor(c.y / 64.0f)))));
         }
@@ -1522,6 +2294,16 @@ namespace MapMesh
             return rd.shaderProperty && rd.shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kTreeAnim);
         }
 
+        // a flat world map's sheets (Flat World Map Framework and the paper maps made for it): put into a distant land
+        // block's file for the map menu, high in the sky and wider than the whole world, loaded with the block as the
+        // character comes near it - from above they would hide everything. The game names a block's own shapes "Land" (its
+        // water hangs elsewhere), a sheet "chunk"; and nothing real is wider than the biggest block (32 cells: a radius
+        // of 93000, up to 100000 with mountains on it)
+        bool IsMapSheet(const RE::NiAVObject* a_obj)
+        {
+            return a_obj->worldBound.radius > 120000.0f || std::string_view(a_obj->name.c_str()).starts_with("chunk");
+        }
+
         void CollectLod(RE::NiAVObject* a_obj, std::vector<RE::BSTriShape*>& a_out, bool a_hidden, int a_depth)
         {
             if (!a_obj || a_depth > 64) {
@@ -1536,7 +2318,7 @@ namespace MapMesh
             }
             const auto geom = a_obj->AsGeometry();
             const auto tri = geom ? geom->AsTriShape() : nullptr;
-            if (!tri) {
+            if (!tri || IsMapSheet(tri)) {
                 return;
             }
             if (IsLodLand(tri)) {
@@ -1548,51 +2330,92 @@ namespace MapMesh
             }
         }
 
-        std::uint64_t LodHash(RE::NiAVObject* a_obj, bool a_hidden, int a_depth)
+        // every mesh under a water root, shown by the game at the moment or not (it hides water the camera does not see,
+        // and the distant water near the character - ours shows it until the cell's own is in)
+        void CollectWater(RE::NiAVObject* a_obj, std::vector<RE::BSTriShape*>& a_out, int a_depth)
         {
             if (!a_obj || a_depth > 64) {
-                return 0;
+                return;
             }
-            const bool    off = a_hidden || a_obj->GetFlags().any(RE::NiAVObject::Flag::kHidden, RE::NiAVObject::Flag::kNotVisible);
-            std::uint64_t h = reinterpret_cast<std::uintptr_t>(a_obj);
             if (const auto node = a_obj->AsNode()) {
                 for (const auto& child : Kids(node)) {
-                    h = Mix(h + LodHash(child.get(), off, a_depth + 1));
+                    CollectWater(child.get(), a_out, a_depth + 1);
                 }
-                return Mix(h);
+                return;
             }
-            return IsLodLand(a_obj) || !off ? Mix(h) : 0;  // land: there or not; an object: shown or not
+            const auto geom = a_obj->AsGeometry();
+            const auto tri = geom ? geom->AsTriShape() : nullptr;
+            if (tri && tri->worldBound.radius > 0.0f && geom->GetGeometryRuntimeData().rendererData) {
+                a_out.push_back(tri);
+            }
         }
 
-        // main thread: a cell's loose shapes looked at - a_water: the water planes lying in it (they hang under the
-        // water system, not under a cell)
-        void TakeLoose(RE::FormID a_cell, RE::NiAVObject* a_root, const std::vector<RE::BSTriShape*>& a_water, RE::FormID a_space, const RE::NiPoint3& a_player, int a_kind = -1)
+        // main thread: where grass grows in a cell - where the ground's texture has grass of its own
+        std::shared_ptr<const Foliage::Ground> GroundOf(RE::TESObjectCELL* a_cell)
         {
-            const bool    lod = a_cell == kLodLand;
-            std::uint64_t hash = lod ? LodHash(a_root, false, 0) : LooseHash(a_root, 0);
+            const auto land = a_cell->IsInteriorCell() ? nullptr : a_cell->GetRuntimeData().cellLand;
+            const auto data = land ? land->loadedData : nullptr;
+            if (!data) {
+                groundless += a_cell->IsInteriorCell() ? 0 : 1;
+                return nullptr;
+            }
+            const auto grows = [](RE::TESLandTexture* a_t) { return a_t && !a_t->textureGrassList.empty(); };
+            // how much of a layer: the numbers' own scale found first (a byte, or a signed one)
+            int most = 0;
+            for (const auto& quarter : data->percents) {
+                for (const auto& point : quarter) {
+                    for (const auto p : point) {
+                        most = std::max(most, static_cast<int>(static_cast<std::uint8_t>(p)));
+                    }
+                }
+            }
+            const float whole = most > 127 ? 255.0f : most > 100 ? 127.0f : 100.0f;
+            auto        out = std::make_shared<Foliage::Ground>();
+            for (std::size_t q = 0; q < 4; ++q) {
+                const bool under = grows(data->defQuadTextures[q]);
+                bool       layer[6];
+                for (std::size_t l = 0; l < 6; ++l) {
+                    layer[l] = grows(data->quadTextures[q][l]);
+                }
+                for (std::size_t v = 0; v < 289; ++v) {
+                    float grass = 0.0f, all = 0.0f;
+                    for (std::size_t l = 0; l < 6; ++l) {
+                        const float w = data->quadTextures[q][l] ? static_cast<float>(static_cast<std::uint8_t>(data->percents[q][v][l])) / whole : 0.0f;
+                        all += w;
+                        grass += layer[l] ? w : 0.0f;
+                    }
+                    grass += under ? std::max(1.0f - all, 0.0f) : 0.0f;
+                    out->grows[q][v] = grass > 0.5f ? 1 : 0;
+                    out->any = out->any || grass > 0.5f;
+                }
+            }
+            const float water = a_cell->GetExteriorWaterHeight();
+            out->water = std::abs(water) < 1.0e6f ? water : -FLT_MAX;
+            unGrassed += out->any ? 0 : 1;
+            return out->any ? out : nullptr;
+        }
+
+        // main thread: loose shapes looked at: a cell's, or (a_root null) the water given
+        void TakeLoose(RE::FormID a_cell, RE::NiAVObject* a_root, const std::vector<RE::BSTriShape*>& a_water, RE::FormID a_space, const RE::NiPoint3& a_player, int a_kind = -1, RE::TESObjectCELL* a_ground = nullptr)
+        {
+            std::uint64_t hash = a_root ? LooseHash(a_root, 0) : 1;
             for (const auto w : a_water) {
+                const auto& c = w->worldBound.center;
                 hash = Mix(hash + reinterpret_cast<std::uintptr_t>(w));
+                hash = Mix(hash ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::int32_t>(c.x))) << 32 | static_cast<std::uint32_t>(static_cast<std::int32_t>(c.y))));
+                hash = Mix(hash ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::int32_t>(c.z))) << 32 | static_cast<std::uint32_t>(static_cast<std::int32_t>(w->worldBound.radius))));
             }
             auto& rec = looseRecs[a_cell];
             if (rec.hash == hash && hash != 0) {
-                for (const auto& [part, i] : rec.parts) {
-                    if (const auto in = InstanceAt(i)) {
-                        in->lastSeen = pass;
-                    }
-                }
                 return;
             }
             rec.hash = hash;
             std::vector<RE::BSTriShape*> shapes;
-            if (lod) {
-                CollectLod(a_root, shapes, false, 0);
-            } else {
-                CollectLoose(a_root, shapes, 0);
-            }
-            for (const auto w : a_water) {
-                Collect(w, shapes, 0);
-            }
+            CollectLoose(a_root, shapes, 0);
+            shapes.insert(shapes.end(), a_water.begin(), a_water.end());
             std::unordered_map<std::uint64_t, std::uint64_t> parts;
+            const auto                                       ground = a_ground ? GroundOf(a_ground) : nullptr;
+            const auto                                       grassKey = [](std::uint64_t a_key) { return Mix(a_key ^ 0x6772617373ull); };
             std::scoped_lock                                 guard(meshLock);
             for (const auto shape : shapes) {
                 const auto key = PartKey(shape);
@@ -1602,26 +2425,454 @@ namespace MapMesh
                 if (const auto it = rec.parts.find(key); it != rec.parts.end()) {
                     parts.emplace(key, it->second);  // the same as before
                     rec.parts.erase(it);
+                    if (const auto grass = rec.parts.find(grassKey(key)); grass != rec.parts.end()) {
+                        parts.emplace(grass->first, grass->second);
+                        rec.parts.erase(grass);
+                    }
                     continue;
                 }
                 const auto distance = shape->worldBound.center.GetDistance(a_player);
-                const int kind = lod ? (IsLodLand(shape) ? kLand : kObjects) : a_kind >= 0 ? a_kind : KindOf(shape);
+                const int kind = a_kind >= 0 ? a_kind : KindOf(shape);
                 if (const auto p = ModelFor(shape, kind, distance); p.model) {
                     parts.emplace(key, Place(p, shape, a_cell, a_space));
+                    // the grass on it: a model of its own, made with the ground
+                    if (kind == kLand && ground && !jobs.empty() && jobs.back().key == p.model->key) {
+                        auto m = std::make_unique<Model>();
+                        m->key = (Mix(++gpuSerial) << 1) | 2;
+                        m->kind = kGrass;
+                        jobs.back().ground = ground;
+                        jobs.back().grass = m->key;
+                        const auto id = m->key;
+                        parts.emplace(grassKey(key), Place({ models.emplace(id, std::move(m)).first->second.get(), true }, shape, a_cell, a_space));
+                    }
                 }
             }
             for (const auto& [key, i] : rec.parts) {
-                // a distant land block once read stays: the game hides (and lets go of) those out of the camera's sight -
-                // the map keeps them all round, the finer lying over the coarser
-                if (const auto in = InstanceAt(i); lod && in && in->model->kind == kLand) {
-                    parts.emplace(key, i);
-                    continue;
-                }
                 rec.leaving.push_back(i);
             }
             rec.parts = std::move(parts);
             ++geometryVersion;
         }
+
+        constexpr float kFineLand = 80000.0f;  // the distant land this near keeps its finest blocks (some twenty cells)
+
+        // The game's distant land, or its distant water (well over a thousand planes), looked at a share at a time: their
+        // blocks listed, the meshes in each gathered, and - when they are not the ones the map has - the new ones placed. The
+        // map keeps what it had until the last is in. The blocks are held meanwhile: one the game lets go stays readable
+        struct LodScan
+        {
+            bool                                                     active = false, water = false, compared = false;
+            RE::FormID                                               space = 0;
+            std::vector<std::pair<RE::NiPointer<RE::NiAVObject>, bool>> blocks;  // ...hidden by the game above them
+            std::vector<RE::NiPointer<RE::BSTriShape>>               shapes;
+            std::size_t                                              block = 0, shape = 0;
+            std::unordered_map<std::uint64_t, std::uint64_t>         parts;
+            static inline std::uint32_t                              looks = 0;  // looks at the distant land seen through
+
+            void Start(RE::NiAVObject* a_root, bool a_water, RE::FormID a_space)
+            {
+                *this = {};
+                if (!a_root) {
+                    return;
+                }
+                active = true;
+                water = a_water;
+                space = a_space;
+                const auto off = [](RE::NiAVObject* a_o) { return a_o->GetFlags().any(RE::NiAVObject::Flag::kHidden, RE::NiAVObject::Flag::kNotVisible); };
+                blocks.emplace_back(RE::NiPointer<RE::NiAVObject>(a_root), false);
+                for (int depth = 0; depth < 4 && blocks.size() < 64; ++depth) {
+                    decltype(blocks) next;
+                    for (auto& [object, hidden] : blocks) {
+                        if (const auto node = object->AsNode()) {
+                            for (const auto& child : Kids(node)) {
+                                if (child) {
+                                    next.emplace_back(RE::NiPointer<RE::NiAVObject>(child.get()), hidden || off(node));
+                                }
+                            }
+                        } else {
+                            next.emplace_back(object, hidden);
+                        }
+                    }
+                    blocks = std::move(next);
+                }
+            }
+
+            // main thread; true: something on the map changed (all of it is in)
+            template <class Over>
+            bool Step(const RE::NiPoint3& a_player, Over&& a_over)
+            {
+                std::vector<RE::BSTriShape*> found;
+                while (block < blocks.size()) {
+                    found.clear();
+                    auto& [object, hidden] = blocks[block++];
+                    if (water) {
+                        CollectWater(object.get(), found, 0);
+                    } else {
+                        CollectLod(object.get(), found, hidden, 0);
+                    }
+                    for (const auto f : found) {
+                        shapes.emplace_back(f);
+                    }
+                    if (a_over()) {
+                        return false;
+                    }
+                }
+                auto& rec = looseRecs[water ? kLodWater : kLodLand];
+                if (!compared) {
+                    compared = true;
+                    std::uint64_t hash = 1;
+                    for (const auto& w : shapes) {
+                        const auto& c = w->worldBound.center;
+                        hash = Mix(hash + reinterpret_cast<std::uintptr_t>(w.get()));
+                        hash = Mix(hash ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::int32_t>(c.x))) << 32 | static_cast<std::uint32_t>(static_cast<std::int32_t>(c.y))));
+                    }
+                    if (rec.hash == hash) {
+                        looks += water ? 0 : 1;
+                        *this = {};
+                        return false;
+                    }
+                    rec.hash = hash;
+                    parts.reserve(shapes.size() + rec.parts.size());
+                    if (a_over()) {
+                        return false;
+                    }
+                }
+                std::scoped_lock guard(meshLock);
+                while (shape < shapes.size()) {
+                    const auto s = shapes[shape++].get();
+                    const auto key = PartKey(s);
+                    if (!parts.contains(key)) {
+                        if (const auto it = rec.parts.find(key); it != rec.parts.end()) {
+                            parts.emplace(key, it->second);  // the same as before
+                        } else if (const auto p = ModelFor(s, water ? kWater : IsLodLand(s) ? kLand : kObjects, s->worldBound.center.GetDistance(a_player), true); p.model) {
+                            parts.emplace(key, Place(p, s, water ? kLodWater : kLodLand, space));
+                        }
+                    }
+                    if (a_over()) {
+                        return false;
+                    }
+                }
+                // a distant land block once read stays: the game hides (and lets go of) those out of the camera's sight - the
+                // map keeps them all round, the finer lying over the coarser. Not for ever: one far off that a bigger block of
+                // the game's now covers goes (else a walk across the world would gather all of it at its finest)
+                std::vector<const Instance*> now;
+                for (const auto& [key, i] : parts) {
+                    if (const auto in = InstanceAt(i); !water && in && in->model->kind == kLand && Drawable(in->model)) {
+                        now.push_back(in);
+                    }
+                }
+                std::vector<std::pair<std::uint64_t, std::uint64_t>> stay;
+                for (const auto& [key, i] : rec.parts) {
+                    if (parts.contains(key)) {
+                        continue;
+                    }
+                    if (const auto in = InstanceAt(i); !water && in && in->model->kind == kLand) {
+                        const float x = (in->box[0] + in->box[3]) * 0.5f, y = (in->box[1] + in->box[4]) * 0.5f, wide = in->box[3] - in->box[0];
+                        const bool  covered = std::hypot(x - a_player.x, y - a_player.y) > kFineLand + wide && std::ranges::any_of(now, [&](const Instance* a_o) {
+                            // the box is a sphere's: the block itself reaches 0.7 of it
+                            const float ox = (a_o->box[0] + a_o->box[3]) * 0.5f, oy = (a_o->box[1] + a_o->box[4]) * 0.5f, reach = (a_o->box[3] - a_o->box[0]) * 0.33f;
+                            return a_o->box[3] - a_o->box[0] > wide * 1.5f && std::abs(ox - x) < reach && std::abs(oy - y) < reach;
+                        });
+                        if (!covered) {
+                            stay.emplace_back(key, i);
+                            continue;
+                        }
+                    }
+                    rec.leaving.push_back(i);
+                }
+                parts.insert(stay.begin(), stay.end());
+                looks += water ? 0 : 1;
+                rec.parts = std::move(parts);
+                ++geometryVersion;
+                *this = {};
+                return true;
+            }
+        };
+
+        // The game's distant trees (its tree LOD): blocks of 4 x 4 cells, in each the trees by their kind and place. Read out of
+        // the terrain's own tree of nodes and made into a model a block. Every read is a careful one (a block may go, or a
+        // game's version have it laid out otherwise: then no distant trees, never a crash) and the numbers are checked
+        // against the block they should lie in
+        bool Read(std::uintptr_t a_from, void* a_to, std::size_t a_size)
+        {
+            SIZE_T got = 0;
+            return a_from > 0x10000 && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(a_from), a_to, a_size, &got) && got == a_size;
+        }
+        template <class T>
+        bool Read(std::uintptr_t a_from, T& a_to)
+        {
+            return Read(a_from, &a_to, sizeof(T));
+        }
+
+        struct TreeScan
+        {
+            struct Node  // RE::BGSTerrainNode
+            {
+                std::uint64_t manager, terrain, objects, trees, mapTerrain, mapObjects, children, parent;
+                std::uint32_t state, number;
+                std::int16_t  x, y;
+                std::uint32_t pad;
+            };
+            static_assert(sizeof(Node) == 0x50);
+            struct Array  // RE::BSTArray
+            {
+                std::uint64_t data;
+                std::uint32_t capacity, pad0, size, pad1;
+            };
+            struct Group  // RE::BGSDistantTreeBlock::TreeGroup
+            {
+                std::uint64_t geometry;
+                Array         trees;
+                std::uint32_t count;
+                std::uint8_t  upToDate, type;
+                std::uint16_t pad;
+            };
+            static_assert(sizeof(Group) == 0x28);
+            using Tree = RE::BGSDistantTreeBlock::InstanceData;
+            struct Block
+            {
+                std::uint64_t              key = 0;  // its cell and how many trees
+                std::int16_t               x = 0, y = 0;
+                std::vector<std::uint64_t> groups;
+            };
+
+            bool                        active = false;
+            RE::FormID                  space = 0;
+            std::uint64_t               manager = 0;
+            std::vector<std::uint64_t>  stack;
+            std::vector<Block>          blocks;
+            std::size_t                 next = 0, looked = 0;
+            std::unordered_map<std::uint64_t, std::uint64_t> parts;
+            static inline int           logs = 0;
+
+            static std::uint64_t Square(std::int16_t a_x, std::int16_t a_y) { return static_cast<std::uint64_t>(static_cast<std::uint16_t>(a_x)) << 16 | static_cast<std::uint16_t>(a_y); }
+
+            void Start(RE::BGSTerrainManager* a_manager, RE::FormID a_space)
+            {
+                *this = {};
+                std::uint64_t root = 0;
+                if (a_manager && Read(reinterpret_cast<std::uintptr_t>(a_manager) + offsetof(RE::BGSTerrainManager, rootNode), root) && root) {
+                    active = true;
+                    space = a_space;
+                    manager = reinterpret_cast<std::uint64_t>(a_manager);
+                    stack.push_back(root);
+                }
+            }
+
+            void Look(std::uint64_t a_node)
+            {
+                Node node{};
+                if (!Read(a_node, node) || node.manager != manager) {
+                    return;
+                }
+                if (std::uint64_t kids[4]{}; node.children && Read(node.children, kids)) {
+                    for (std::uint64_t k = 0; k < 4; ++k) {
+                        // four pointers; or the four nodes themselves, each beginning with its manager
+                        if (const auto kid = kids[0] == manager ? node.children + k * sizeof(Node) : kids[k]) {
+                            stack.push_back(kid);
+                        }
+                    }
+                }
+                std::uint64_t at = 0, back = 0;
+                Array         groups{};
+                if (!node.trees || !Read(node.trees + 0x28, at) || !at || !Read(at + 0x78, back) || back != a_node || !Read(at, groups) || groups.size == 0 || groups.size > 512) {
+                    return;
+                }
+                Block block;
+                block.x = node.x;
+                block.y = node.y;
+                block.groups.resize(groups.size);
+                if (!Read(groups.data, block.groups.data(), groups.size * sizeof(std::uint64_t))) {
+                    return;
+                }
+                std::uint32_t count = 0;
+                for (const auto g : block.groups) {
+                    if (Group group{}; g && Read(g, group) && group.trees.size < 65536) {
+                        count += group.trees.size;
+                    }
+                }
+                if (count > 0) {
+                    block.key = Square(node.x, node.y) << 32 | count;
+                    blocks.push_back(std::move(block));
+                }
+            }
+
+            // a tree's card: how wide and high (the game's own numbers for this kind; a fir's when they make no sense)
+            static void Size(std::uint64_t a_geometry, float& a_wide, float& a_tall)
+            {
+                a_wide = 560.0f;
+                a_tall = 1150.0f;
+                const auto shape = reinterpret_cast<RE::BSTriShape*>(a_geometry);
+                std::uint64_t data = 0, desc = 0;
+                RE::BSGraphics::TriShape buffer{};
+                const auto&   rd = shape->GetGeometryRuntimeData();
+                if (!Read(reinterpret_cast<std::uintptr_t>(&rd.rendererData), data) || !Read(reinterpret_cast<std::uintptr_t>(&rd.vertexDesc), desc) || !data || !Read(data, buffer) || !buffer.rawVertexData) {
+                    return;
+                }
+                const auto    stride = static_cast<std::uint32_t>(desc & 0xF) * 4;
+                std::uint8_t  raw[4 * 60]{};
+                if (stride < 8 || stride > 60 || !Read(reinterpret_cast<std::uintptr_t>(buffer.rawVertexData), raw, stride * 4)) {
+                    return;
+                }
+                for (const bool full : { stride >= 12, false }) {
+                    float reach = 0.0f, lo = FLT_MAX, hi = -FLT_MAX;
+                    for (std::uint32_t v = 0; v < 4; ++v) {
+                        const auto p = ReadPosition(raw + v * stride, full);
+                        reach = std::max(reach, std::hypot(p.x, p.y));
+                        lo = std::min(lo, p.z);
+                        hi = std::max(hi, p.z);
+                    }
+                    if (reach > 30.0f && reach < 3000.0f && hi - lo > 100.0f && hi - lo < 6000.0f) {
+                        a_wide = reach * 2.0f;
+                        a_tall = hi;
+                        return;
+                    }
+                }
+            }
+
+            // main thread, under meshLock: a block's trees as one model on the map
+            std::uint64_t Build(const Block& a_block)
+            {
+                constexpr float   kWide = kCellSize * 4.0f, kOver = 600.0f;
+                const float       x0 = static_cast<float>(a_block.x) * kCellSize, y0 = static_cast<float>(a_block.y) * kCellSize;
+                Foliage::Mesh     mesh;
+                std::vector<Tree> trees;
+                std::size_t       made = 0, stray = 0;
+                std::string       said;
+                for (const auto g : a_block.groups) {
+                    Group           group{};
+                    RE::NiTransform world{};
+                    if (!g || !Read(g, group) || !group.geometry || group.trees.size == 0 || group.trees.size > 65535 ||
+                        !Read(reinterpret_cast<std::uintptr_t>(&reinterpret_cast<RE::NiAVObject*>(group.geometry)->world), world)) {
+                        continue;
+                    }
+                    trees.resize(group.trees.size);
+                    if (!Read(group.trees.data, trees.data(), trees.size() * sizeof(Tree))) {
+                        continue;
+                    }
+                    float wide, tall;
+                    Size(group.geometry, wide, tall);
+                    // their places from the shape's own, or from the block's corner: whichever puts them into the block
+                    const float from[2][2]{ { world.translate.x, world.translate.y }, { x0, y0 } };
+                    int         best = -1;
+                    std::size_t most = trees.size() * 9 / 10;
+                    for (int f = 0; f < 2; ++f) {
+                        const auto in = static_cast<std::size_t>(std::ranges::count_if(trees, [&](const Tree& a_t) {
+                            const float x = from[f][0] + HalfToFloat(a_t.x) - x0, y = from[f][1] + HalfToFloat(a_t.y) - y0;
+                            return x > -kOver && x < kWide + kOver && y > -kOver && y < kWide + kOver;
+                        }));
+                        if (in > most) {
+                            most = in;
+                            best = f;
+                        }
+                    }
+                    if (said.empty()) {
+                        const auto& t = trees.front();
+                        said = std::format("first group: {} trees, card {:.0f} x {:.0f}, shape at {:.0f} {:.0f} {:.0f}, first tree {:.1f} {:.1f} {:.1f} scale {:.2f}, origin {}", trees.size(), wide, tall,
+                            world.translate.x, world.translate.y, world.translate.z, HalfToFloat(t.x), HalfToFloat(t.y), HalfToFloat(t.z), HalfToFloat(t.scale), best);
+                    }
+                    if (best < 0) {
+                        stray += trees.size();
+                        continue;
+                    }
+                    for (const auto& t : trees) {
+                        const float x = from[best][0] + HalfToFloat(t.x), y = from[best][1] + HalfToFloat(t.y), z = world.translate.z + HalfToFloat(t.z);
+                        const float scale = HalfToFloat(t.scale);
+                        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && scale > 0.05f && scale < 10.0f && made < 20'000) {
+                            Foliage::DistantTree(mesh, x, y, z, wide * scale * 0.75f, tall * scale);
+                            ++made;
+                        }
+                    }
+                }
+                if (Settings::Map().debugLog && logs < 12) {
+                    ++logs;
+                    logger::info("map 3d: distant trees, block {} {}: {} made, {} did not fit; {}", a_block.x, a_block.y, made, stray, said);
+                }
+                if (made == 0) {
+                    return 0;
+                }
+                auto m = std::make_unique<Model>();
+                m->key = (Mix(++gpuSerial) << 1) | 2;
+                m->kind = kTrees;
+                m->state = kReady;
+                Finish(std::move(mesh), m->geo);
+                m->triangles = m->geo.triangles;
+                Instance in;
+                in.row[0][0] = in.row[1][1] = in.row[2][2] = 1.0f;
+                in.box[0] = m->geo.minX, in.box[1] = m->geo.minY, in.box[2] = m->geo.minZ;
+                in.box[3] = m->geo.maxX, in.box[4] = m->geo.maxY, in.box[5] = m->geo.maxZ;
+                in.owner = kLodTrees;
+                in.space = space;
+                in.triangles = m->triangles;
+                in.baked = true;
+                m->lastUsed = pass;
+                const auto key = m->key;
+                in.model = models.emplace(key, std::move(m)).first->second.get();
+                return Put(in);
+            }
+
+            template <class Over>
+            void Step(const RE::NiPoint3& a_player, Over&& a_over)
+            {
+                while (!stack.empty()) {
+                    const auto node = stack.back();
+                    stack.pop_back();
+                    if (++looked > 20'000) {
+                        *this = {};
+                        return;
+                    }
+                    Look(node);
+                    if (a_over()) {
+                        return;
+                    }
+                }
+                auto&            rec = looseRecs[kLodTrees];
+                std::scoped_lock guard(meshLock);
+                while (next < blocks.size()) {
+                    const auto& block = blocks[next++];
+                    if (parts.contains(block.key)) {
+                        continue;
+                    }
+                    if (const auto it = rec.parts.find(block.key); it != rec.parts.end()) {
+                        parts.emplace(block.key, it->second);
+                        continue;
+                    }
+                    parts.emplace(block.key, Build(block));  // (0: none could be made of it - not tried again)
+                    if (a_over()) {
+                        return;
+                    }
+                }
+                // one the game let go stays while it is near (it drops those the character stands in), unless it came anew
+                std::unordered_set<std::uint64_t> squares;
+                for (const auto& block : blocks) {
+                    squares.insert(block.key >> 32);
+                }
+                bool changed = false;
+                for (const auto& [key, i] : rec.parts) {
+                    if (parts.contains(key)) {
+                        continue;
+                    }
+                    const float x = (static_cast<float>(static_cast<std::int16_t>(key >> 48)) + 2.0f) * kCellSize, y = (static_cast<float>(static_cast<std::int16_t>(key >> 32)) + 2.0f) * kCellSize;
+                    if (!squares.contains(key >> 32) && std::hypot(x - a_player.x, y - a_player.y) < kFineLand) {
+                        parts.emplace(key, i);
+                        continue;
+                    }
+                    if (i) {
+                        rec.leaving.push_back(i);
+                    }
+                    changed = true;
+                }
+                changed = changed || parts.size() != rec.parts.size();
+                rec.parts = std::move(parts);
+                if (changed) {
+                    ++geometryVersion;
+                    if (Settings::Map().debugLog) {
+                        logger::info("map 3d: distant trees: {} blocks of the game's ({} nodes looked at), {} on the map", blocks.size(), looked, rec.parts.size());
+                    }
+                }
+                *this = {};
+            }
+        };
 
         // main thread: the parts replaced go once every new part of their cell is read (or could not be); a new one
         // where an old one of its kind lay takes its time on (no fade in again)
@@ -1658,13 +2909,21 @@ namespace MapMesh
                 if (waiting) {
                     continue;
                 }
+                std::vector<std::uint64_t> shown;  // only one that was on a picture has a time to hand on
+                std::ranges::copy_if(rec.leaving, std::back_inserter(shown), [](std::uint64_t a_h) {
+                    const auto in = InstanceAt(a_h);
+                    return in && in->shownAt > 0.0f;
+                });
                 for (const auto& [key, n] : rec.parts) {
+                    if (shown.empty()) {
+                        break;
+                    }
                     const auto newIn = InstanceAt(n);
                     if (!newIn || newIn->shownAt > 0.0f) {
                         continue;
                     }
                     auto& in = *newIn;
-                    for (const auto o : rec.leaving) {
+                    for (const auto o : shown) {
                         const auto oldIn = InstanceAt(o);
                         if (!oldIn || oldIn->shownAt <= 0.0f || oldIn->model->kind != in.model->kind) {
                             continue;
@@ -1695,6 +2954,8 @@ namespace MapMesh
         // frames like the rest
         constexpr float kPassEvery = 45.0f;     // seconds between the passes over everything loaded
         constexpr float kCellsEvery = 0.25f;    // the loaded cells looked at this often (which came in)
+        constexpr float kLodEvery = 1.0f;       // the distant land and water (a walk over a couple of thousand blocks)
+        constexpr float kTreesEvery = 3.0f;     // ...the distant trees
         constexpr float kWatchStep = 0.25f;     // a reference followed is looked at this often...
         constexpr int   kWatchLoaded = 8;       // ...this many times after its 3D loaded (or after it last moved)
         constexpr int   kWatchActivated = 24;   // ...after it, or something near it, was activated
@@ -1716,7 +2977,22 @@ namespace MapMesh
             bool                                looseDone = false;
             std::vector<std::pair<float, RE::FormID>> again;    // a cell come in, gone over again at that Now()
             std::unordered_map<RE::FormID, Watch>     watched;  // references followed
-            float                                     nextPass = 0.0f, nextCells = 0.0f;
+            float                                     nextPass = 0.0f, nextCells = 0.0f, nextLod = 0.0f;
+            bool                                      waterDue = false, landTurn = false;
+            LodScan                                   lod;
+            TreeScan                                  trees;
+            float                                     nextTrees = 0.0f;
+            // the cells the game let go: off the map too, once the distant land stands in for them
+            struct Left
+            {
+                float         at = 0.0f;  // Now() it went
+                std::uint32_t looks = 0;  // LodScan::looks then
+            };
+            std::unordered_set<RE::FormID>       loaded;  // the loaded cells by their squares (ExteriorId)
+            std::unordered_map<RE::FormID, Left> left;    // let go, still on the map
+            std::vector<RE::FormID>              check;   // the references to look over: check[checked] on, a frame's share at a time
+            std::size_t                          checked = 0;
+            bool                                 checkDue = false;  // ...listed anew when that is done
         };
         Sweep sweep;
 
@@ -1749,6 +3025,17 @@ namespace MapMesh
         std::mutex              eventLock;
         std::vector<RE::FormID> loadedRefs;     // 3D came or went (the game's event; any thread)
         std::vector<RE::FormID> activatedRefs;  // activated (the game's event; any thread)
+
+        // a loose item on the map (allShown), picked up: its 3D is gone, and maybe its cell - off the map at once
+        bool PickedUp(RE::TESObjectREFR* a_ref)
+        {
+            const auto base = a_ref && allShown && refRecs.contains(a_ref->GetFormID()) ? a_ref->GetBaseObject() : nullptr;
+            if (!base || !IsLooseItem(base) || a_ref->Get3D()) {
+                return false;
+            }
+            ForgetRef(a_ref->GetFormID());
+            return true;
+        }
 
         struct LoadSink : RE::BSTEventSink<RE::TESObjectLoadedEvent>
         {
@@ -1843,32 +3130,9 @@ namespace MapMesh
             return coords ? ExteriorId(coords->cellX, coords->cellY) : a_cell->GetFormID();
         }
 
-        // main thread, under meshLock: what was left behind goes once too much is placed (the oldest first), and models
-        // no longer placed once they hold too much GPU memory
+        // main thread, under meshLock: models no longer placed go once they hold too much GPU memory (the longest unused first)
         void Evict()
         {
-            std::size_t total = 0;
-            for (const auto& in : instances) {
-                total += in.model ? in.triangles : 0;
-            }
-            if (total > kKeptTriangles) {
-                std::vector<std::pair<std::uint64_t, std::uint64_t>> old;  // last seen, handle
-                for (std::uint32_t slot = 1; slot < instances.size(); ++slot) {
-                    const auto& in = instances[slot];
-                    if (in.model && in.lastSeen + 1 < pass) {
-                        old.emplace_back(in.lastSeen, (static_cast<std::uint64_t>(in.serial) << 32) | slot);
-                    }
-                }
-                std::ranges::sort(old);
-                for (const auto& [seen, handle] : old) {
-                    if (total <= kKeptTriangles) {
-                        break;
-                    }
-                    total -= InstanceAt(handle)->triangles;
-                    Unplace(handle);
-                }
-                ++geometryVersion;
-            }
             std::size_t bytes = 0;
             std::vector<std::pair<std::uint64_t, std::uint64_t>> unused;
             for (const auto& [key, m] : models) {
@@ -1887,11 +3151,7 @@ namespace MapMesh
                 }
                 auto& m = *models[key];
                 bytes -= m.bytes;
-                for (const auto p : { m.vb, m.ib }) {
-                    if (p) {
-                        releaseQueue.push_back(p);
-                    }
-                }
+                arena.Remove(m.up);
                 models.erase(key);
             }
         }
@@ -1929,7 +3189,7 @@ namespace MapMesh
                     out += std::format("\n    instance {:016X}: at {:.0f} {:.0f} {:.0f}, box z {:.0f}..{:.0f}, scale row {:.2f} {:.2f} {:.2f}, space {:08X}, shown at {:.1f}, baked {}; "
                                        "model {:016X} kind {} state {} triangles {} (geo {}) bytes {} on GPU {} placed {}",
                         h, in->row[0][3], in->row[1][3], in->row[2][3], in->box[2], in->box[5], in->row[0][0], in->row[1][1], in->row[2][2], in->space, in->shownAt, in->baked,
-                        m->key, m->kind, m->state, m->triangles, m->geo.triangles, m->bytes, m->vb != nullptr, m->placed.size());
+                        m->key, m->kind, m->state, m->triangles, m->geo.triangles, m->bytes, static_cast<bool>(m->up), m->placed.size());
                     out += std::format(" - decoded from '{}' {}, extent x {:.0f}..{:.0f} y {:.0f}..{:.0f} z {:.0f}..{:.0f}", m->from, m->swapped ? "swapped" : "as flagged", m->extent[0], m->extent[3], m->extent[1], m->extent[4], m->extent[2], m->extent[5]);
                 }
             }
@@ -1998,8 +3258,10 @@ namespace MapMesh
         {
             std::vector<RE::FormID> now;
             sweep.roots.clear();
+            std::unordered_set<RE::FormID> loaded;
             for (const auto cell : LoadedCells(a_player)) {
                 now.push_back(cell->GetFormID());
+                loaded.insert(CellId(cell));
                 if (const auto data = cell->GetRuntimeData().loadedData; data && data->cell3D) {
                     sweep.roots.insert(data->cell3D.get());
                 }
@@ -2019,6 +3281,15 @@ namespace MapMesh
                 }
             }
             sweep.known = std::move(now);
+            for (const auto id : sweep.loaded) {
+                if (!loaded.contains(id)) {
+                    sweep.left.try_emplace(id, a_now, LodScan::looks);
+                }
+            }
+            for (const auto id : loaded) {
+                sweep.left.erase(id);  // back before it went
+            }
+            sweep.loaded = std::move(loaded);
             for (auto it = sweep.again.begin(); it != sweep.again.end();) {
                 if (it->first > a_now) {
                     ++it;
@@ -2035,22 +3306,35 @@ namespace MapMesh
             }
         }
 
-        // main thread: the game's distant land and water taken again when they change (it swaps their blocks as one goes)
-        void LookAtLod(RE::PlayerCharacter* a_player, RE::FormID a_space)
+        // main thread: the game's distant land and water taken again when they change (it swaps their blocks as one goes), in
+        // turns; a_until: a share of a frame
+        void LookAtLod(RE::PlayerCharacter* a_player, RE::FormID a_space, float a_now, std::chrono::steady_clock::time_point a_until)
         {
             const auto here = a_player->GetParentCell();
             const auto tes = RE::TES::GetSingleton();
-            if (!tes || !here || here->IsInteriorCell()) {
+            // switched off in the settings: a look begun is seen through all the same (what it placed is in no list until then)
+            if (!tes || !here || here->IsInteriorCell() || (!Settings::Map().look.distant && !sweep.lod.active)) {
                 return;
             }
-            const auto player = a_player->GetPosition();
-            if (tes->lodLandRoot) {
-                TakeLoose(kLodLand, tes->lodLandRoot, {}, a_space, player, kLand);
+            {
+                const TaskTimer timed{ Task::kDistant };
+                if (!sweep.lod.active) {
+                    if (a_now < sweep.nextLod) {
+                        return;
+                    }
+                    sweep.nextLod = a_now + kLodEvery * 0.5f;  // the land, half its time later the water
+                    sweep.landTurn = !sweep.landTurn;
+                    sweep.lod.Start(sweep.landTurn ? tes->lodLandRoot : tes->objLODWaterRoot, !sweep.landTurn, a_space);
+                    if (!sweep.lod.active) {
+                        return;
+                    }
+                }
+                if (!sweep.lod.Step(a_player->GetPosition(), [&] { return std::chrono::steady_clock::now() >= a_until; })) {
+                    return;
+                }
             }
-            if (tes->objLODWaterRoot) {
-                TakeLoose(kLodWater, tes->objLODWaterRoot, {}, a_space, player, kWater);
-            }
-            if (Settings::Map().debugLog) {
+            if (Settings::Map().debugLog && tes->lodLandRoot) {
+                const Aside        aside;
                 static std::size_t landParts = 0, waterParts = 0;
                 const auto         land = looseRecs[kLodLand].parts.size(), water = looseRecs[kLodWater].parts.size();
                 if (land != landParts || water != waterParts) {
@@ -2105,12 +3389,114 @@ namespace MapMesh
             }
         }
 
+        // is a reference's 3D one the game shows: in the scene, not kept aside with a cell it let go (a big rock or building
+        // stays in it past the loaded cells)
+        bool InScene(RE::TESObjectREFR* a_ref, const RE::NiAVObject* a_scene)
+        {
+            const RE::NiAVObject* at = a_ref ? a_ref->Get3D() : nullptr;
+            if (!at) {
+                return false;
+            }
+            if (const auto cell = a_ref->GetParentCell(); cell && cell->IsAttached()) {
+                return true;
+            }
+            while (at->parent) {
+                at = at->parent;
+            }
+            return at == a_scene;
+        }
+
+        // main thread: what the game let go leaves the map with it: the landscape of the cells gone, and every reference
+        // standing there that the game shows no more - a moment later, once the distant land that stands in for them is in
+        // (no hole meanwhile). So the map never holds more than what is loaded. Coming back they are taken anew (their
+        // models mostly found again)
+        template <class Over>
+        void LeaveCells(RE::PlayerCharacter* a_player, float a_now, Over&& a_over)
+        {
+            if (!sweep.left.empty()) {
+                const auto here = a_player->GetParentCell();
+                const auto tes = RE::TES::GetSingleton();
+                if (!here || here->IsInteriorCell()) {
+                    return;
+                }
+                const auto distant = tes && Settings::Map().look.distant && tes->lodLandRoot ? tes->lodLandRoot->AsNode() : nullptr;
+                const bool standIn = distant && !Kids(distant).empty();
+                std::optional<bool> up;  // the distant land all on the GPU (asked once)
+                bool                gone = false;
+                std::scoped_lock    guard(meshLock);
+                for (auto it = sweep.left.begin(); it != sweep.left.end();) {
+                    const float since = a_now - it->second.at;
+                    bool        ready = since >= kLeaveAfter;
+                    if (ready && standIn && since < kLeaveAtMost) {
+                        ready = LodScan::looks - it->second.looks >= 2;
+                        if (ready && !up) {
+                            const auto lod = looseRecs.find(kLodLand);
+                            up = lod != looseRecs.end() && std::ranges::all_of(lod->second.parts, [](const auto& a_p) {
+                                const auto in = InstanceAt(a_p.second);
+                                return !in || Drawable(in->model);
+                            });
+                        }
+                        ready = ready && *up;
+                    }
+                    if (!ready) {
+                        ++it;
+                        continue;
+                    }
+                    if (const auto land = looseRecs.find(it->first); land != looseRecs.end()) {
+                        for (const auto& [key, i] : land->second.parts) {
+                            Unplace(i);
+                        }
+                        for (const auto i : land->second.leaving) {
+                            Unplace(i);
+                        }
+                        looseRecs.erase(land);
+                    }
+                    it = sweep.left.erase(it);
+                    gone = true;
+                }
+                if (gone) {
+                    ++geometryVersion;
+                    sweep.checkDue = true;
+                }
+            }
+            if (sweep.checked >= sweep.check.size()) {
+                sweep.check.clear();
+                sweep.checked = 0;
+                if (!sweep.checkDue) {
+                    return;
+                }
+                sweep.checkDue = false;
+                for (const auto& [id, rec] : refRecs) {
+                    if (!sweep.loaded.contains(rec.square) && !sweep.left.contains(rec.square)) {
+                        sweep.check.push_back(id);
+                    }
+                }
+            }
+            const auto            body = a_player->Get3D();
+            const RE::NiAVObject* scene = body;
+            while (scene && scene->parent) {
+                scene = scene->parent;
+            }
+            for (; sweep.checked < sweep.check.size() && !a_over(); ++sweep.checked) {
+                const auto id = sweep.check[sweep.checked];
+                const auto rec = refRecs.find(id);
+                if (rec == refRecs.end() || sweep.loaded.contains(rec->second.square)) {
+                    continue;  // back meanwhile
+                }
+                if (!InScene(RE::TESForm::LookupByID<RE::TESObjectREFR>(id), scene)) {
+                    ForgetRef(id);
+                    ++perf.left;
+                }
+            }
+        }
+
         // main thread: a pass over everything loaded
         void StartPass()
         {
             for (const auto id : sweep.known) {
                 Queue(id);
             }
+            sweep.checkDue = sweep.space != 0 && !sweep.loaded.empty() && (*sweep.loaded.begin() >> 24) == 0xFF;  // outside
             ++pass;
             ++perf.passes;
             ++live.passes;
@@ -2144,32 +3530,60 @@ namespace MapMesh
             }
         }
 
-        // the water planes lying in a cell, outside every cell's tree
-        std::vector<RE::BSTriShape*> WaterOf(RE::FormID a_cell, bool a_inside)
+        // main thread: the loaded cells' water taken again when it changes
+        void LookAtWater(RE::PlayerCharacter* a_player, RE::FormID a_space)
         {
-            std::vector<RE::BSTriShape*> out;
-            const auto                   ws = RE::TESWaterSystem::GetSingleton();
+            const auto ws = RE::TESWaterSystem::GetSingleton();
+            const auto tes = RE::TES::GetSingleton();
             if (!ws) {
-                return out;
+                return;
             }
-            RE::BSSpinLockGuard guard(ws->lock);
-            for (const auto& object : ws->waterObjects) {
-                const auto shape = object ? object->shape.get() : nullptr;
-                const auto tri = shape ? shape->AsTriShape() : nullptr;
-                if (!tri) {
-                    continue;
-                }
-                bool inTree = false;
-                for (RE::NiAVObject* o = tri; o && !inTree; o = o->parent) {
-                    inTree = sweep.roots.contains(o);
-                }
-                const auto& c = tri->worldBound.center;
-                const auto  id = a_inside ? a_cell : ExteriorId(static_cast<std::int32_t>(std::floor(c.x / kCellSize)), static_cast<std::int32_t>(std::floor(c.y / kCellSize)));
-                if (!inTree && id == a_cell) {
-                    out.push_back(tri);
+            std::vector<RE::NiPointer<RE::BSTriShape>> kept;  // held on to past the lock
+            std::vector<RE::BSTriShape*>               water;
+            std::size_t                                held = 0, distant = 0, unready = 0;
+            {
+                RE::BSSpinLockGuard guard(ws->lock);
+                water.reserve(ws->waterObjects.size());
+                for (const auto& object : ws->waterObjects) {
+                    const auto shape = object ? object->shape.get() : nullptr;
+                    const auto tri = shape ? shape->AsTriShape() : nullptr;
+                    if (!tri) {
+                        continue;
+                    }
+                    ++held;
+                    if (tri->worldBound.radius <= 0.0f || !tri->GetGeometryRuntimeData().rendererData) {
+                        ++unready;  // just made: next time
+                        continue;
+                    }
+                    bool lod = false;
+                    for (RE::NiAVObject* o = tri; o && !lod && tes; o = o->parent) {
+                        lod = o == tes->objLODWaterRoot || o == tes->lodLandRoot;
+                    }
+                    if (lod) {
+                        ++distant;
+                        continue;  // the distant water's own (LookAtLod)
+                    }
+                    kept.emplace_back(tri);
+                    water.push_back(tri);
                 }
             }
-            return out;
+            TakeLoose(kOwnWater, nullptr, water, a_space, a_player->GetPosition(), kWater);
+            if (Settings::Map().debugLog) {
+                const Aside aside;
+                static std::uint64_t last = 0;
+                const auto           now = looseRecs[kOwnWater].hash;
+                if (now != last) {
+                    last = now;
+                    std::string out;
+                    for (const auto w : water) {
+                        const auto& c = w->worldBound.center;
+                        out += std::format("\n    cell {:.1f} {:.1f} z {:.0f} r {:.0f}, {} triangles, flags {:X}", c.x / kCellSize, c.y / kCellSize, c.z, w->worldBound.radius,
+                            w->GetTrishapeRuntimeData().triangleCount, w->GetFlags().underlying());
+                    }
+                    logger::info("map 3d: water: the game holds {} planes ({} distant, {} not ready), {} taken, {} on the map{}", held, distant, unready, water.size(),
+                        looseRecs[kOwnWater].parts.size(), out);
+                }
+            }
         }
 
         // main thread: everything other than this world space (or room) goes from the map; the models stay (a city
@@ -2193,8 +3607,9 @@ namespace MapMesh
         void Work(RE::PlayerCharacter* a_player, RE::FormID a_space)
         {
             const auto start = std::chrono::steady_clock::now();
-            const auto deadline = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(kWorkMs));
+            auto       deadline = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(kWorkMs));
             const auto over = [&] { return std::chrono::steady_clock::now() >= deadline; };
+            const double asideBefore = asideMs;
             const auto player = a_player->GetPosition();
             const auto here = a_player->GetParentCell();
             const bool inside = here && here->IsInteriorCell();
@@ -2203,15 +3618,35 @@ namespace MapMesh
                 sweep = {};
                 sweep.space = a_space;
             }
-            TakeDecoded();
-            SettleLoose();
+            {
+                const TaskTimer timed{ Task::kSettle };
+                TakeDecoded();
+                SettleLoose();
+            }
             const float now = Now();
             if (now >= sweep.nextCells) {
                 sweep.nextCells = now + kCellsEvery;
+                sweep.waterDue = true;
+                const TaskTimer timed{ Task::kCells };
                 LookAtCells(a_player, now);
-                if (Settings::Map().look.distant) {
-                    LookAtLod(a_player, a_space);
+            } else if (std::exchange(sweep.waterDue, false)) {  // a frame each: none takes the time of all three
+                const TaskTimer timed{ Task::kWater };
+                LookAtWater(a_player, a_space);
+            } else if (sweep.trees.active || (now >= sweep.nextTrees && !sweep.lod.active)) {
+                const TaskTimer timed{ Task::kDistant };
+                if (!sweep.trees.active) {
+                    sweep.nextTrees = now + kTreesEvery;
+                    const auto world = a_player->GetWorldspace();
+                    if (!inside && world && Settings::Map().look.distant) {
+                        sweep.trees.Start(world->GetTerrainManager(), a_space);
+                    }
                 }
+                if (sweep.trees.active) {
+                    const auto until = std::chrono::steady_clock::now() + (deadline - start) / 2;
+                    sweep.trees.Step(player, [&] { return std::chrono::steady_clock::now() >= until; });
+                }
+            } else {
+                LookAtLod(a_player, a_space, now, std::chrono::steady_clock::now() + (deadline - start) / 2);
             }
             if (now >= sweep.nextPass) {
                 sweep.nextPass = now + kPassEvery;
@@ -2242,6 +3677,10 @@ namespace MapMesh
                 return cell && cell->IsAttached() && (inside ? cell == here : (!cell->IsInteriorCell() && a_ref->GetWorldspace() == a_player->GetWorldspace()));
             };
 
+            const auto   refsStart = std::chrono::steady_clock::now();
+            const double refsAside = asideMs;
+            // on a slow machine the work above may take the whole share, frame after frame: the references get theirs anyway
+            deadline = std::max(deadline, refsStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(kRefsMs)));
             // what the game said loaded or unloaded, or was activated: first
             std::vector<RE::FormID> events, activated;
             {
@@ -2250,14 +3689,18 @@ namespace MapMesh
                 activated.swap(activatedRefs);
             }
             for (const auto id : activated) {
-                if (const auto ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(id); ours(ref)) {
+                const auto ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(id);
+                if (ours(ref)) {
                     Activated(ref);
+                }
+                if (allShown && ref && refRecs.contains(id) && ref->GetBaseObject() && IsLooseItem(ref->GetBaseObject())) {
+                    Track(id, kWatchLoaded);  // about to be picked up
                 }
             }
             std::size_t next = 0;
             for (; next < events.size() && !over(); ++next) {
                 const auto ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(events[next]);
-                if (!ours(ref)) {
+                if (PickedUp(ref) || !ours(ref)) {
                     continue;
                 }
                 TakeRef(ref, a_space, player);
@@ -2270,6 +3713,8 @@ namespace MapMesh
                 loadedRefs.insert(loadedRefs.begin(), events.begin() + static_cast<std::ptrdiff_t>(next), events.end());
             }
 
+            LeaveCells(a_player, now, over);
+
             // the references followed: those due looked at again - one that changed followed on
             for (auto it = sweep.watched.begin(); it != sweep.watched.end() && !over();) {
                 auto& w = it->second;
@@ -2278,7 +3723,7 @@ namespace MapMesh
                     continue;
                 }
                 const auto ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(it->first);
-                if (!ours(ref)) {
+                if (PickedUp(ref) || !ours(ref)) {
                     it = sweep.watched.erase(it);
                     continue;
                 }
@@ -2305,7 +3750,7 @@ namespace MapMesh
                     sweep.looseDone = true;
                     if (data && data->cell3D) {
                         const auto id = CellId(cell);
-                        TakeLoose(id, data->cell3D.get(), WaterOf(id, inside), a_space, player);
+                        TakeLoose(id, data->cell3D.get(), {}, a_space, player, -1, cell);
                     }
                     continue;
                 }
@@ -2332,7 +3777,10 @@ namespace MapMesh
                     sweep.looseDone = false;
                 }
             }
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            if (Settings::Map().debugLog) {
+                NoteTask(Task::kRefs, static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - refsStart).count() - (asideMs - refsAside)));
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() - (asideMs - asideBefore);
             perf.workMs += ms;
             perf.workMax = std::max(perf.workMax, ms);
             live.workMs += ms;
@@ -2343,14 +3791,12 @@ namespace MapMesh
         void DropAllGeometry()
         {
             for (auto& [key, m] : models) {
-                for (const auto p : { m->vb, m->ib }) {
-                    if (p) {
-                        releaseQueue.push_back(p);
-                    }
-                }
+                arena.Remove(m->up);
             }
             models.clear();
             instances.assign(1, {});
+            balls.assign(1, {});
+            toUpload.clear();
             freeSlots.clear();
             for (auto& job : jobs) {
                 graveyard.push_back(std::move(job.keep));
@@ -2494,30 +3940,28 @@ namespace MapMesh
             ++roadVersion;
         }
 
-        // render thread, under meshLock: queued meshes read back from their GPU buffers into their models without waiting
-        // for the GPU - the buffers are copied this frame and read a frame or two later, once the copies are done (a read
-        // right after the copy would wait for everything the GPU has queued: a stall a frame)
-        void ReadBack(ID3D11Device* a_device, ID3D11DeviceContext* a_context)
+        // render thread, under meshLock: queued meshes read back from their GPU buffers without waiting for the GPU - the
+        // buffers are copied this frame and read a frame or two later, once the copies are done (a read right after the copy
+        // would wait for everything the GPU has queued: a stall a frame) - and handed to the worker to decode
+        template <class Over>
+        void ReadBack(ID3D11Device* a_device, ID3D11DeviceContext* a_context, Over&& a_over)
         {
             constexpr std::size_t kPerFrame = 48;
-            // the copies started earlier: read those done, the rest stay for the next frame
-            std::size_t done = 0;
-            for (auto it = inFlight.begin(); it != inFlight.end();) {
-                auto&                    p = *it;
+            // the copies started earlier, in their order: once one is not done, neither are those after it
+            while (!inFlight.empty() && !a_over()) {
+                auto&                    p = inFlight.front();
                 auto&                    job = p.job;
                 D3D11_MAPPED_SUBRESOURCE vmap{}, imap{};
                 const HRESULT            vr = p.vbCopy ? a_context->Map(p.vbCopy, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &vmap) : E_FAIL;
                 if (vr == DXGI_ERROR_WAS_STILL_DRAWING) {
-                    ++it;
-                    continue;
+                    break;
                 }
                 HRESULT ir = E_FAIL;
                 if (SUCCEEDED(vr) && job.rawIndices.empty() && p.ibCopy) {
                     ir = a_context->Map(p.ibCopy, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &imap);
                     if (ir == DXGI_ERROR_WAS_STILL_DRAWING) {
                         a_context->Unmap(p.vbCopy, 0);
-                        ++it;
-                        continue;
+                        break;
                     }
                 }
                 const auto found = models.find(job.key);
@@ -2526,71 +3970,71 @@ namespace MapMesh
                 if (SUCCEEDED(vr)) {
                     D3D11_BUFFER_DESC vd{};
                     p.vbCopy->GetDesc(&vd);
-                    const std::uint16_t* indices = job.rawIndices.empty() ? nullptr : job.rawIndices.data();
-                    std::size_t          indexBytes = static_cast<std::size_t>(job.triangleCount) * 6;
-                    if (!indices && SUCCEEDED(ir)) {
+                    DecodeJob out;
+                    out.ownIndices = std::move(job.rawIndices);
+                    if (out.ownIndices.empty() && SUCCEEDED(ir)) {
                         D3D11_BUFFER_DESC id{};
                         p.ibCopy->GetDesc(&id);
                         if (job.triangleCount == 0) {  // a multi-part shape: all of its index buffer
                             job.triangleCount = id.ByteWidth / 6;
-                            indexBytes = static_cast<std::size_t>(job.triangleCount) * 6;
                         }
-                        indices = id.ByteWidth >= indexBytes ? static_cast<const std::uint16_t*>(imap.pData) : nullptr;
+                        if (const std::size_t count = static_cast<std::size_t>(job.triangleCount) * 3; m && id.ByteWidth >= count * 2) {
+                            const auto from = static_cast<const std::uint16_t*>(imap.pData);
+                            out.ownIndices.assign(from, from + count);
+                        }
                     }
                     if (job.vertexCount == 0) {
                         job.vertexCount = std::min<std::uint32_t>(vd.ByteWidth / job.stride, 65536);
                     }
-                    if (m && indices && vd.ByteWidth >= static_cast<std::size_t>(job.vertexCount) * job.stride) {
-                        Geometry geo;
-                        ok = Decode(job.keep ? job.keep->name.c_str() : "", static_cast<const std::uint8_t*>(vmap.pData), job.stride, job.vertexCount, job.full, indices,
-                            job.triangleCount, job.world, job.bound, geo, true, false);
-                        const bool huge = ok && (geo.maxX - geo.minX > 3000.0f || geo.maxY - geo.minY > 3000.0f);  // bigger than a land block
-                        if (readLogs < 10 || (huge && readLogs < 60)) {
-                            ++readLogs;
-                            const auto& b = job.bound;
-                            logger::info("map 3d: GPU read '{}': {} verts, {} tris, stride {}, vb {} bytes, indices from {} -> {} -> {} triangles kept "
-                                         "({} bad index, {} too long); bound r {:.0f} at ({:.0f} {:.0f} {:.0f}), mesh x {:.0f}..{:.0f} y {:.0f}..{:.0f}",
-                                job.keep ? job.keep->name.c_str() : "", job.vertexCount, job.triangleCount, job.stride, vd.ByteWidth,
-                                !job.rawIndices.empty() ? "the CPU copy" : "the GPU", ok ? "decoded" : "NOT decoded", geo.triangles, rejectedIndex, rejectedEdge, b.radius,
-                                b.center.x, b.center.y, b.center.z, geo.minX, geo.maxX, geo.minY, geo.maxY);
+                    const std::size_t bytes = static_cast<std::size_t>(job.vertexCount) * job.stride;
+                    if (m && !out.ownIndices.empty() && bytes > 0 && vd.ByteWidth >= bytes) {
+                        const auto from = static_cast<const std::uint8_t*>(vmap.pData);
+                        out.ownData.assign(from, from + bytes);
+                        out.key = job.key;
+                        out.keep = std::move(job.keep);
+                        out.stride = job.stride;
+                        out.vertexCount = job.vertexCount;
+                        out.triangleCount = job.triangleCount;
+                        out.full = job.full;
+                        out.world = job.world;
+                        out.bound = job.bound;
+                        out.distance = job.distance;
+                        out.distantPart = job.distantPart;
+                        out.kind = job.kind;
+                        out.ground = job.ground;
+                        out.grass = job.grass;
+                        out.read = true;
+                        {
+                            std::scoped_lock guard(workLock);
+                            out.generation = workGeneration;
+                            workQueue.push(std::move(out));
                         }
-                        // a cell without landscape data gets a perfectly flat block at the world's default height: a
-                        // placeholder nobody walks on, a huge empty sheet on the map
-                        const bool placeholder = ok && m->kind == kLand && geo.maxZ - geo.minZ < 1.0f;
-                        if (placeholder && flatLandLogs < 20) {
-                            ++flatLandLogs;
-                            logger::info("map 3d: flat placeholder land '{}' at z {:.0f}, x {:.0f}..{:.0f} y {:.0f}..{:.0f} - left out", job.keep ? job.keep->name.c_str() : "",
-                                geo.minZ, geo.minX, geo.maxX, geo.minY, geo.maxY);
-                        }
-                        ok = ok && geo.triangles > 0 && !placeholder;
-                        if (ok) {
-                            m->geo = std::move(geo);
-                            m->triangles = m->geo.triangles;
-                        }
+                        workWake.notify_one();
+                        ok = true;
                     }
                     if (SUCCEEDED(ir)) {
                         a_context->Unmap(p.ibCopy, 0);
                     }
                     a_context->Unmap(p.vbCopy, 0);
                 }
-                if (m) {
-                    m->state = ok ? kReady : kFailed;
-                    ++geometryVersion;
+                if (!ok) {
+                    if (m) {
+                        m->state = kFailed;
+                        ++geometryVersion;
+                    }
+                    if (const auto g = models.find(job.grass); job.grass && g != models.end()) {
+                        g->second->state = kFailed;  // no ground, no grass: nothing to wait for
+                    }
+                    ++gpuFailed;
+                    graveyard.push_back(std::move(job.keep));
                 }
-                ok ? ++gpuRead : ++gpuFailed;
                 if (p.vbCopy) {
                     p.vbCopy->Release();
                 }
                 if (p.ibCopy) {
                     p.ibCopy->Release();
                 }
-                graveyard.push_back(std::move(job.keep));
-                it = inFlight.erase(it);
-                ++done;
-            }
-            if (done && jobs.empty() && inFlight.empty()) {
-                logger::info("map 3d: GPU reads done - {} meshes read, {} could not be decoded, {} stray triangles so far", gpuRead.load(), gpuFailed.load(),
-                    strayTriangles.load());
+                inFlight.pop_front();
             }
 
             // new copies, read in a later frame
@@ -2608,7 +4052,7 @@ namespace MapMesh
                 a_context->CopyResource(out, a_src);
                 return out;
             };
-            while (!jobs.empty() && inFlight.size() < kPerFrame) {
+            while (!jobs.empty() && inFlight.size() < kPerFrame && !a_over()) {
                 InFlight p{ std::move(jobs.front()) };
                 jobs.pop_front();
                 p.vbCopy = copyOf(p.job.vb.p);
@@ -2616,6 +4060,45 @@ namespace MapMesh
                 p.job.vb.reset();  // copied: the game's own may go now
                 p.job.ib.reset();
                 inFlight.push_back(std::move(p));
+            }
+        }
+
+        // render thread, every frame: the models on their way to the GPU - read back, taken over decoded, sent up - as many as
+        // a frame's share of time allows (more of it with a whole place waiting: just loaded)
+        void Stream(ID3D11Device* a_device, ID3D11DeviceContext* a_context)
+        {
+            const TaskTimer timed{ Task::kStream };
+            const auto      start = std::chrono::steady_clock::now();
+            std::scoped_lock guard(meshLock);
+            TakeDecoded(true);
+            if (toUpload.empty() && jobs.empty() && inFlight.empty()) {
+                return;
+            }
+            const auto share = std::chrono::microseconds(toUpload.size() + jobs.size() > 300 ? 1200 : 300);
+            const auto within = [&](std::chrono::microseconds a_part) { return [=] { return std::chrono::steady_clock::now() - start >= a_part; }; };
+            ReadBack(a_device, a_context, within(toUpload.empty() ? share : share / 2));
+            for (const auto over = within(share); !toUpload.empty();) {
+                const auto found = models.find(toUpload.front());
+                toUpload.pop_front();
+                const auto m = found != models.end() ? found->second.get() : nullptr;
+                if (!m || m->state != kReady || m->up || m->placed.empty()) {
+                    continue;  // gone, up already, or shown by nothing now (Place asks again)
+                }
+                const std::size_t bytes = m->geo.verts.size() * sizeof(float) + m->geo.indices.size() * sizeof(std::uint32_t);
+                m->up = arena.Add(a_device, a_context, m->geo.verts, m->geo.indices);
+                if (!m->up) {
+                    m->state = kFailed;
+                    logger::warn("map 3d: could not upload a model ({} triangles)", m->triangles);
+                    continue;
+                }
+                m->bytes = bytes;
+                m->geo = {};  // the GPU has it now
+                ++perf.uploads;
+                ++live.uploads;
+                ++geometryVersion;
+                if (over()) {
+                    break;
+                }
             }
         }
 
@@ -2632,29 +4115,35 @@ cbuffer C : register(b0)
 {
     float4 row0, row1, row2, row3;  // world point -> clip space (orthographic)
     float4 player;     // xyz, w = cut height
-    float4 groundLook;    // rgb, a opacity
+    float4 groundLook;    // a opacity
     float4 geometryLook;
-    float4 lines;      // x grid size, y contour step (0 = off), z strength
-    float4 shade;      // x depth shade, y interior, z style (0 colour, 1 vanilla), w the diagnostics' colours
+    float4 lines;      // x grid size, y contour step (0 = off), z strength, w the shadows'
+    float4 shade;      // x depth shade, y interior, z (unused), w the diagnostics' colours
     float4 occluder;   // the character on this picture: px centre, px radii (z = 0: no occlusion cut)
     float4 occluder2;  // x: the character's depth on this picture, y: feet height to keep, z: the cut takes the objects only
     float4 timing;     // x now (s), y fade-in time (s)
     float4 roadBox;    // x widened by this many world units, w on
-    float4 roadLook;   // rgb
-    float4 water;      // rgb, a on
-    float4 under;      // x the water's level, y 0..1 the character under it (the water not drawn, what lies below its level tinted)
+    float4 roadLook;   // (unused)
+    float4 water;      // a on
+    float4 under;      // x the water's level, y 0..1 the character under it (the water not drawn, what lies below its level tinted), z materials told apart
     float4 landOrigin;    // x, y: the cell at texel 0, 0 of the land mask
     float4 fog;           // the fog of war: rgb, a how thick (0: none)
     float4 fogMap;        // xy: the world point at the fog texture's corner, z: world units a texel, w: the edge's noise
     float4 fogView;       // xy: the picture's size (px)
+    float4 leaves;        // crowns, bushes, grass: a opacity
+    float4 sunX, sunY, sunZ;  // world point -> the sun's map (clip space)
+    float4 sunDir;        // towards the sun, w the light's colour: 0 the sun's .. 1 the moon's, under 0 neither (no sky)
+    float4 sunLook;       // x how dark its shadows (0: none), y world units a texel, z a texel's size (0..1), w 1: their edges softened
 };
 cbuffer K : register(b1)
 {
-    float4 kind;    // x: 0 objects, 1 the landscape, 2 water
+    float4 kind;    // x: 0 objects, 1 the landscape, 2 water, 3 crowns, 4 bushes, 5 grass
 };
 Texture2D<float2> roadMask : register(t0);  // per pixel of this picture: a road drawn there, its height
 Texture2D<float>  fogTex : register(t1);    // the fog of war round the character: how far each square was seen
-Texture2D<float>  landMask : register(t2);  // 32 x 32 exterior cells round the character: 1 where their own landscape is in
+Texture2D<float>  sunMap : register(t5);    // what the sun sees: how far off the first thing in its way is
+SamplerComparisonState sunCmp : register(s0);
+Texture2D<float>  landMask : register(t2);  // 32 x 32 exterior cells round the character: bits / 255 - 1 their own landscape is in, 2 their own water
 
 float Hash(float2 p)
 {
@@ -2737,6 +4226,7 @@ struct VSOut
     nointerpolation float fadeFrom : TEXCOORD2;  // Now() its instance went on the map while it fades in (0: not fading)
     nointerpolation float mark : TEXCOORD3;      // the detailed log: the reference picked in the console, drawn red
     nointerpolation float lod : TEXCOORD4;       // the game's distant land or water
+    nointerpolation float tint : TEXCOORD5;      // what grows: 1 snowy, 2 autumn, 3 dead; an object: its material
 };
 
 // a world point onto the picture
@@ -2750,6 +4240,7 @@ VSOut Project(float3 w, float fadeFrom)
     o.fadeFrom = fadeFrom;
     o.mark = 0.0;
     o.lod = 0.0;
+    o.tint = 0.0;
     return o;
 }
 
@@ -2767,10 +4258,59 @@ VSOut VS(VSIn v)
 {
     float4 q = float4(v.p, 1.0);
     // the distant land a little lower: the cells' own landscape fading in over it lies on top
-    VSOut  o = Project(float3(dot(v.r0, q), dot(v.r1, q), dot(v.r2, q) - 48.0 * v.extra.w), v.extra.x);
+    VSOut  o = Project(float3(dot(v.r0, q), dot(v.r1, q), dot(v.r2, q) - 48.0 * max(v.extra.w, 0.0)), v.extra.x);
     o.mark = v.extra.y;
     o.lod = v.extra.z;
+    o.tint = -v.extra.w;  // below 0: the distant land, lowered
     return o;
+}
+
+// the sun's map: depth alone, of what throws shadows (objects, trees, bushes)
+struct SunOut
+{
+    float4 pos : SV_Position;
+    float  cut : SV_ClipDistance0;
+};
+
+SunOut VSSun(VSIn v)
+{
+    float4 q = float4(v.p, 1.0);
+    float4 w = float4(dot(v.r0, q), dot(v.r1, q), dot(v.r2, q), 1.0);
+    SunOut o;
+    o.pos = float4(dot(sunX, w), dot(sunY, w), dot(sunZ, w), 1.0);
+    // what the picture does not show throws no shadow either: over the cut; far off things where the cell's own are in
+    o.cut = 1.0;
+    if (v.extra.z > 1.5) {
+        o.cut = 1.0;  // left out cell by cell already
+    } else if (v.extra.z > 0.5) {
+        int2 c = int2(floor(w.xy / 4096.0)) - int2(landOrigin.xy);
+        if (all(c >= 0) && all(c < 32)) {
+            uint own = uint(landMask.Load(int3(c, 0)) * 255.0 + 0.5);
+            o.cut = (own & (v.extra.w < -0.5 ? 1u : 4u)) ? -1.0 : 1.0;
+        }
+    } else if (player.w < 1.0e6) {
+        o.cut = player.z + player.w - w.z;
+    }
+    return o;
+}
+
+// how much of the sun a surface gets, 0 .. 1 (n: its normal, towards the view)
+float Sunlit(float3 w, float3 n)
+{
+    bool   soft = sunLook.w > 0.5;
+    float4 q = float4(w + n * (sunLook.y * (soft ? 2.6 : 1.2) + 1.5), 1.0);
+    float2 uv = float2(dot(sunX, q) * 0.5 + 0.5, 0.5 - dot(sunY, q) * 0.5);
+    float  z = saturate(dot(sunZ, q)) - 0.00006;
+    if (!soft) {
+        return sunMap.SampleCmpLevelZero(sunCmp, uv, z);
+    }
+    float sum = 0.0;
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            sum += (2 - abs(x)) * (2 - abs(y)) * sunMap.SampleCmpLevelZero(sunCmp, uv + float2(x, y) * sunLook.z * 1.4, z);
+        }
+    }
+    return sum / 16.0;
 }
 
 // the road triangles: in world space already
@@ -2779,7 +4319,8 @@ VSOut VSRoad(float3 p : POSITION)
     return Project(p, 0.0);
 }
 
-// strokes: parallel lines across u, about 1.5 px wide and a_px apart on screen, anchored in the world (they
+)"
+                               R"(// strokes: parallel lines across u, about 1.5 px wide and a_px apart on screen, anchored in the world (they
 // do not swim when the map moves); the spacing snaps to powers of two and the two nearest blend as the zoom changes
 float StrokeAt(float u, float spacing, float pix)
 {
@@ -2847,19 +4388,31 @@ float2 PSRoad(VSOut i) : SV_Target
     return float2(1.0, i.world.z);
 }
 
+// an object's tone by its material (Material), on top of the one colour all of them have
+static const float3 kTone[10] = { float3(1.0, 1.0, 1.0), float3(0.86, 0.70, 0.53), float3(0.66, 0.60, 0.53), float3(0.68, 0.74, 0.80), float3(1.04, 1.03, 1.0),
+                                  float3(0.86, 0.86, 0.86), float3(0.72, 0.69, 0.55), float3(1.0, 0.68, 0.56), float3(1.22, 1.26, 1.32), float3(0.58, 0.48, 0.38) };
+
 float4 PS(VSOut i) : SV_Target
 {
     float3 w = i.world;
+    bool   isWater = kind.x > 1.5 && kind.x < 2.5;
+    bool   isLeaf = kind.x > 2.5;
     // the distant land and water: not where a cell's own landscape is in
-    if (i.lod > 0.5) {
+    if (i.lod > 0.5 && i.lod < 1.5) {
         int2 c = int2(floor(w.xy / 4096.0)) - int2(landOrigin.xy);
-        if (all(c >= 0) && all(c < 32) && landMask.Load(int3(c, 0)) > 0.5) {
-            discard;
+        // the mask: 1 the cell's own landscape is in, 2 its own water is; the distant land gives way to the one, the
+        // distant water only to the other (loaded land with its water still missing keeps the distant water);
+        // 4 the cell is in, its neighbours or not: the distant trees go, its own stand there
+        if (all(c >= 0) && all(c < 32)) {
+            uint own = uint(landMask.Load(int3(c, 0)) * 255.0 + 0.5);
+            if (own & (isLeaf ? 4u : isWater ? 2u : 1u)) {
+                discard;
+            }
         }
     }
     // the cut, 1: inside, everything over the head (a ceiling would hide the whole room); outside the objects only (an
     // underground world's roof), the landscape and the distant land stay
-    if (w.z > player.z + player.w && (occluder2.z < 0.5 || (kind.x < 0.5 && i.lod < 0.5))) {
+    if (w.z > player.z + player.w && (occluder2.z < 0.5 || ((kind.x < 0.5 || isLeaf) && i.lod < 0.5))) {
         if (i.mark > 0.5) {
             return float4(0.2, 0.4, 1.0, 1.0);  // picked, but cut away over the head: blue
         }
@@ -2882,7 +4435,7 @@ float4 PS(VSOut i) : SV_Target
     }
     // the character under water: only what lies under its surface - what stands over it (ice floes, boats, the
     // shore, bridges) fades out as they dive (the water's own meshes go too, by their kind)
-    float above = under.y > 0.0 && kind.x < 1.5 && w.z > under.x - 8.0 ? 1.0 - under.y : 1.0;
+    float above = under.y > 0.0 && !isWater && w.z > under.x - 8.0 ? 1.0 - under.y : 1.0;
     if (above <= 0.01) {
         discard;
     }
@@ -2904,22 +4457,34 @@ float4 PS(VSOut i) : SV_Target
     float3 n = normalize(nc);
     float  up = abs(n.z);
     float  flat = smoothstep(0.55, 0.85, up);
-    float3 L = normalize(float3(-0.45, 0.55, 0.7));
-    float  light = 0.55 + 0.6 * abs(dot(n, L));
+    float3 L = sunDir.xyz;
+    // (inside there is no sun: light from above, no side of anything in the dark)
+    float  light = shade.y > 0.5 ? 0.74 + 0.22 * up + 0.10 * abs(dot(n, L)) : 0.55 + 0.6 * abs(dot(n, L));
+    float  shadow = 0.0;
+    if (sunLook.x > 0.0) {
+        // with shadows: one side of a house lit, the other not (its normal towards the view), and where something stands in
+        // the sun's way, the light of the sky alone
+        float3 f = dot(n, row2.xyz) > 0.0 ? -n : n;
+        float  sun = saturate(dot(f, L));
+        // (the distant land lies lowered: its shadows as if it did not, or they would break where it meets the cells' own)
+        shadow = sun > 0.0 || isWater ? (1.0 - Sunlit(w + float3(0.0, 0.0, 48.0 * max(-i.tint, 0.0)), f)) * 0.78 * saturate(sunLook.x) : 0.0;
+        light = lerp(light, 0.47 + 0.20 * (f.z * 0.5 + 0.5) + 0.44 * sun * (1.0 - shadow), saturate(sunLook.x));
+        light *= 1.0 - 0.25 * shadow * max(sunLook.x - 1.0, 0.0);
+    }
+    float3 tone3 = kind.x < 0.5 && under.z > 0.5 ? kTone[clamp(int(i.tint + 0.5), 0, 9)] : float3(1.0, 1.0, 1.0);
     // the diagnostics: each surface coloured by what it is - objects red, the landscape green, water blue, the game's distant
-    // land and objects (LOD) yellow - so a screenshot tells what covers the map
+    // land and objects (LOD) yellow, what grows violet - so a screenshot tells what covers the map
     if (shade.w > 0.5) {
-        float3 c = i.lod > 0.5 ? float3(1.0, 0.85, 0.1) : kind.x > 1.5 ? float3(0.2, 0.4, 1.0) : kind.x > 0.5 ? float3(0.2, 0.85, 0.3) : float3(0.95, 0.25, 0.2);
+        float3 c = isLeaf ? float3(0.75, 0.3, 0.9) : i.lod > 0.5 ? float3(1.0, 0.85, 0.1) : isWater ? float3(0.2, 0.4, 1.0) : kind.x > 0.5 ? float3(0.2, 0.85, 0.3) : float3(0.95, 0.25, 0.2);
         return float4(c * light, 1.0);
     }
     // world units per pixel, for lines of a steady width on screen (taken here: no gradients inside branches)
     float3 fw = float3(fwidth(w.x), fwidth(w.y), fwidth(w.z));
     float  pix = max(max(fw.x, fw.y), 1e-4);
 
-    bool  isWater = kind.x > 1.5;
     // ground: the landscape; inside (no landscape there) the flat floors
-    float isGround = isWater ? 0.0 : kind.x > 0.5 ? 1.0 : shade.y > 0.5 ? step(0.5, flat) : 0.0;
-    float4 look = isGround > 0.5 || isWater ? groundLook : geometryLook;
+    float isGround = isWater || isLeaf ? 0.0 : kind.x > 0.5 ? 1.0 : shade.y > 0.5 ? step(0.5, flat) : 0.0;
+    float  opacity = isLeaf ? leaves.a : isGround > 0.5 || isWater ? groundLook.a : geometryLook.a;
 
     // lines on the ground: a grid and height lines, like a survey map
     float lineW = pix * 1.2 + 0.01;
@@ -2936,7 +4501,7 @@ float4 PS(VSOut i) : SV_Target
     // a road: from the picture's road mask (the road triangles drawn into it - exact at any zoom), only where the
     // surface is at the road's height (not a roof over it) and not too steep; widened by roadBox.x world units; its
     // border softened over a pixel (half its own, half the ring around)
-    float onRoad = roadBox.w * (isWater ? 0.0 : 1.0) * smoothstep(0.3, 0.6, up);
+    float onRoad = roadBox.w * (isWater || isLeaf ? 0.0 : 1.0) * smoothstep(0.3, 0.6, up);
     float roadFill = 0.0;
     if (onRoad > 0.0) {
         int2  rp = int2(i.pos.xy);
@@ -2953,45 +4518,94 @@ float4 PS(VSOut i) : SV_Target
     float rim = saturate(1.0 - (player.z + player.w - w.z) / 25.0);
 
     float3 col;
-    if (shade.z > 0.5) {
-        // the vanilla local map: one dark sepia palette whatever the colours set - the floor dark, what stands on it
-        // lighter, roads and the cut's edges lightest, water a dull slate; a little grain like the game's map
-        float tone;
-        if (isWater) {
-            tone = 0.16 * (0.9 + 0.3 * WaterLines(w, pix));
-        } else {
-            tone = (isGround > 0.5 ? 0.30 : 0.56) * light;
-            tone -= (grid * 0.05 + contour * 0.08) * lines.z;
-            tone = lerp(tone, 0.62 * light, roadFill * 0.8);
-        }
-        tone = (tone + rim * 0.30 + occRim * 0.35) * depthMul;
-        tone *= 0.93 + 0.07 * Noise(w.xy / 37.0);
-        float t = saturate(tone);
-        col = lerp(float3(0.045, 0.042, 0.036), float3(0.93, 0.87, 0.73), t * t * (3.0 - 2.0 * t));
-        if (isWater) {
-            col = lerp(col, float3(0.17, 0.20, 0.21), 0.55);
-        }
-        col = Under(col, w.z, isWater, float3(0.17, 0.20, 0.21));
-        col = i.mark > 0.5 ? lerp(col, float3(1.0, 0.1, 0.1), 0.75) : col;  // picked in the console: tinted red, through the same cuts
+    // the palette of the game's own local map: one dark sepia - the floor dark, what stands on it
+    // lighter (inside, where the floor is most of the map, less apart), roads and the cut's edges lightest, water a dull slate; a little grain like the game's map
+    float tone;
+    if (isWater) {
+        tone = 0.16 * (0.9 + 0.3 * WaterLines(w, pix)) * (1.0 - 0.3 * shadow);
     } else {
-        if (isWater) {
-            col = water.rgb * (0.9 + 0.25 * WaterLines(w, pix));
-        } else {
-            col = look.rgb * light;
-            col += grid * float3(0.10, 0.15, 0.22) * lines.z;
-            col += contour * float3(0.12, 0.22, 0.30) * lines.z;
-            col = lerp(col, roadLook.rgb * light, roadFill * 0.9);
-        }
-        // a bright rim where the cut opens things up
-        col += rim * float3(0.35, 0.45, 0.6);
-        col += occRim * float3(0.45, 0.65, 0.85);
-        // below the character it gets darker with depth, above slightly lighter
-        col *= depthMul;
-        col = Under(col, w.z, isWater, water.rgb);
-        col = i.mark > 0.5 ? lerp(col, float3(1.0, 0.1, 0.1), 0.75) : col;
+        tone = (isLeaf ? (i.tint > 0.5 && i.tint < 1.5 ? 0.58 : kind.x > 4.5 ? 0.47 : 0.40) * (0.88 + 0.24 * Noise(w.xy / 700.0)) : isGround > 0.5 ? (shade.y > 0.5 ? 0.46 : 0.30) : (shade.y > 0.5 ? 0.62 : 0.56)) * light;
+        tone -= (grid * 0.05 + contour * 0.08) * lines.z;
+        tone = lerp(tone, 0.62 * light, roadFill * 0.8);
+    }
+    tone = (tone + rim * 0.30 + occRim * 0.35) * depthMul;
+    tone *= 0.93 + 0.07 * Noise(w.xy / 37.0);
+    float t = saturate(tone);
+    col = lerp(float3(0.045, 0.042, 0.036), float3(0.93, 0.87, 0.73), t * t * (3.0 - 2.0 * t));
+    col *= lerp(lerp(tone3, float3(1.0, 1.0, 1.0), 0.3), float3(1.0, 1.0, 1.0), roadFill);  // milder on the old paper
+    if (isWater) {
+        col = lerp(col, float3(0.17, 0.20, 0.21), 0.55);
+    }
+    if (isLeaf && (i.tint < 0.5 || i.tint > 1.5)) {
+        col *= i.tint > 1.5 ? float3(1.08, 0.96, 0.74) : float3(0.84, 1.0, 0.70);  // a breath of colour: told from the houses
+    }
+    col = Under(col, w.z, isWater, float3(0.17, 0.20, 0.21));
+    col = i.mark > 0.5 ? lerp(col, float3(1.0, 0.1, 0.1), 0.75) : col;  // picked in the console: tinted red, through the same cuts
+    // the light's colour: warm by day, the shade a little cooler; the moon's by night
+    if (sunDir.w >= 0.0 && i.mark < 0.5) {
+        float3 day = lerp(float3(1.08, 1.00, 0.86), float3(0.97, 0.98, 1.00), shadow);
+        float3 moon = lerp(float3(0.62, 0.82, 1.24), float3(0.50, 0.68, 1.12), shadow);
+        col *= lerp(day, moon, sunDir.w);
     }
     // one way out: the fog of war over it (its code once in the shader)
-    return Fogged(float4(col, look.a * fade * above * (isWater ? 1.0 - under.y : 1.0)), w.xy);  // water: gone from under it
+    return Fogged(float4(col, opacity * fade * above * (isWater ? 1.0 - under.y : 1.0)), w.xy);  // water: gone from under it
+}
+)"
+                               R"(
+// ---- corners darkened, edges brightened, by the picture's own depth: only on what stands on the map (the stencil), so the
+// land's own steps, where the cells' meets the distant, draw no lines. Multiplied into the picture (0.5: as it was)
+cbuffer P : register(b2)
+{
+    float4 toX, toY;     // clip space -> the world's x, y
+    float4 cavity;       // x: the ring's radius (px), y: ...in world units, z: depth a world unit
+};
+Texture2DMS<float> depthMs : register(t3);
+Texture2D<float>   depth1 : register(t4);
+
+float DepthAt(int2 p, uint s, uniform bool ms)
+{
+    p = clamp(p, int2(0, 0), int2(fogView.xy) - 1);
+    return ms ? depthMs.Load(p, s) : depth1.Load(int3(p, 0));
+}
+
+float4 Shade(float4 pos, uint s, uniform bool ms)
+{
+    int2  p = int2(pos.xy);
+    float d = DepthAt(p, s, ms);
+    if (d >= 0.99999) {
+        discard;
+    }
+    // how the surface bends: what lies on opposite sides of the pixel nearer to the view than it is (a corner) or further
+    // (a roof's edge). A slope bends nowhere, whichever way it leans; a whole house's height is no corner
+    static const float2 kPairs[4] = { float2(1, 0), float2(0, 1), float2(0.7071, 0.7071), float2(0.7071, -0.7071) };
+    float dark = 0.0, bright = 0.0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        int2  o = int2(round(kPairs[k] * cavity.x));
+        float a = DepthAt(p + o, s, ms), b = DepthAt(p - o, s, ms);
+        a = a >= 0.99999 ? d : a;
+        b = b >= 0.99999 ? d : b;
+        float bend = (d - 0.5 * (a + b)) / cavity.z / cavity.y;  // in the ring's own size
+        dark += saturate(bend * 1.6 - 0.1) * saturate(2.0 - bend * 0.4);
+        bright += saturate(-bend * 1.6 - 0.1);
+    }
+    float f = 1.0 - 0.11 * dark * lines.w + 0.07 * bright * lines.w;
+    // not on what the fog of war hides: its shape would show through
+    if (fog.a > 0.0) {
+        float4 clip = float4(pos.x / fogView.x * 2.0 - 1.0, 1.0 - pos.y / fogView.y * 2.0, d, 1.0);
+        f = lerp(1.0, f, lerp(1.0, SeenAt(float2(dot(toX, clip), dot(toY, clip))), fog.a));
+    }
+    return float4((0.5 * saturate(f * 0.5) * 2.0).xxx, 1.0);
+}
+
+float4 PSShade(float4 pos : SV_Position) : SV_Target
+{
+    return Shade(pos, 0, false);
+}
+
+// (each sample by itself: the lines it draws are as smooth as the edges)
+float4 PSShadeMs(float4 pos : SV_Position, uint s : SV_SampleIndex) : SV_Target
+{
+    return Shade(pos, s, true);
 }
 )";
 
@@ -3014,8 +4628,15 @@ float4 PS(VSOut i) : SV_Target
             float         fog[4];
             float         fogMap[4];
             float         fogView[4];
+            float         leaves[4];
+            float         sunX[4], sunY[4], sunZ[4], sunDir[4], sunLook[4];
         };
         static_assert(sizeof(Constants) % 16 == 0);
+
+        struct ShadeConstants
+        {
+            float toX[4], toY[4], cavity[4];
+        };
 
         // the minimap's picture
         struct Target
@@ -3025,6 +4646,8 @@ float4 PS(VSOut i) : SV_Target
             ID3D11RenderTargetView*   rtv = nullptr;
             ID3D11Texture2D*          depth = nullptr;
             ID3D11DepthStencilView*   dsv = nullptr;
+            ID3D11ShaderResourceView* depthSrv = nullptr;  // the corners' pass reads it...
+            ID3D11DepthStencilView*   dsvRead = nullptr;   // ...while its stencil says where to
             ID3D11Texture2D*          resolved = nullptr;
             ID3D11ShaderResourceView* srv = nullptr;
             ID3D11Texture2D*          roadMask = nullptr;  // the road mask: covered, the road's height
@@ -3035,10 +4658,13 @@ float4 PS(VSOut i) : SV_Target
             std::uint64_t             lastSig = 0;
             bool                      lastSettled = false;  // nothing was fading in or waiting to go up
             bool                      drawn = false;
+            float                                 tall = 300.0f;  // how far over or under the character what it shows lies
+            View                                  lastView;  // the view it was drawn for
+            std::chrono::steady_clock::time_point lastLook{};  // when it was last looked at whether to draw a new one
 
             void Release()
             {
-                for (IUnknown* p : std::initializer_list<IUnknown*>{ srv, resolved, dsv, depth, rtv, color, roadMaskSrv, roadMaskRtv, roadMask }) {
+                for (IUnknown* p : std::initializer_list<IUnknown*>{ srv, resolved, depthSrv, dsvRead, dsv, depth, rtv, color, roadMaskSrv, roadMaskRtv, roadMask }) {
                     if (p) {
                         p->Release();
                     }
@@ -3047,10 +4673,57 @@ float4 PS(VSOut i) : SV_Target
             }
         };
 
+        // the view with room round it (View::margin): what its picture is drawn for - turned or moved a little, the view still
+        // lies on it. A whole number of pixels either side: shown unturned, a pixel is a pixel
+        View Widened(const View& a_view)
+        {
+            View      v = a_view;
+            const int x = static_cast<int>(std::ceil(static_cast<float>(a_view.width) * a_view.margin)), y = static_cast<int>(std::ceil(static_cast<float>(a_view.height) * a_view.margin));
+            if (x <= 0 && y <= 0) {
+                return v;
+            }
+            v.width += 2 * x;
+            v.height += 2 * y;
+            const float by[2]{ static_cast<float>(a_view.width) / static_cast<float>(v.width), static_cast<float>(a_view.height) / static_cast<float>(v.height) };
+            for (int i = 0; i < 2; ++i) {
+                for (auto& n : v.rows[i]) {
+                    n *= by[i];
+                }
+            }
+            v.range /= std::min(by[0], by[1]);
+            v.occluder[0] += static_cast<float>(x);
+            v.occluder[1] += static_cast<float>(y);
+            return v;
+        }
+
+        // the picture drawn for a_old (widened) as it lies under the view a_new, widened a_wide. False: it cannot stand for
+        // it any more - another place or size, turned past its room, or what stands tall on it would lean visibly wrong
+        bool StandsFor(const View& a_old, const View& a_new, const View& a_wide, float a_tall, float (&a_uv)[6])
+        {
+            constexpr float kOff = 1.0f, kSlack = 1.5f;  // px what lies a_tall over or under the character may be off by; px past the edge
+            if (a_old.width != a_wide.width || a_old.height != a_wide.height || a_old.space != a_new.space || a_old.distant != a_new.distant || a_old.night != a_new.night || !std::equal(std::begin(a_old.sunDir), std::end(a_old.sunDir), a_new.sunDir)) {
+                return false;
+            }
+            float lean[2];
+            if (!Reproject::Map(a_old.rows, a_new.rows, a_new.player.z, a_uv, lean)) {
+                return false;
+            }
+            const float w = static_cast<float>(a_old.width), h = static_cast<float>(a_old.height);
+            return std::hypot(lean[0] * w, lean[1] * h) * 0.5f * a_tall <= kOff && Reproject::Covers(a_uv, a_new.round, kSlack / std::min(w, h));
+        }
+
+        // the view on its own fresh picture: the room round it left off
+        void Fresh(const View& a_view, const View& a_wide, float (&a_uv)[6])
+        {
+            const float w = static_cast<float>(a_view.width) / static_cast<float>(a_wide.width), h = static_cast<float>(a_view.height) / static_cast<float>(a_wide.height);
+            const float uv[6]{ (1.0f - w) * 0.5f, w, 0.0f, (1.0f - h) * 0.5f, 0.0f, h };
+            std::copy(std::begin(uv), std::end(uv), a_uv);
+        }
+
         struct Renderer
         {
             bool                     tried = false, ready = false;
-            UINT                     samples = 1;
+            UINT                     samples = 1, most = 1;  // now (View::smooth), and what the machine can
             ID3D11VertexShader*      vs = nullptr;
             ID3D11PixelShader*       ps = nullptr;
             ID3D11InputLayout*       layout = nullptr;
@@ -3072,6 +4745,34 @@ float4 PS(VSOut i) : SV_Target
             // the fog of war: its shaders, the texture round the character (shared by both pictures)
             ID3D11VertexShader*       vsFog = nullptr;
             ID3D11PixelShader*        psFog = nullptr;
+            // the sun's shadows: a map of what it sees for each picture, drawn again only once the picture leaves it or what
+            // stands there changes (any of these missing: no shadows)
+            struct Sun
+            {
+                ID3D11Texture2D*          tex = nullptr;
+                ID3D11DepthStencilView*   dsv = nullptr;
+                ID3D11ShaderResourceView* srv = nullptr;
+                UINT                      size = 0;
+                bool                      failed = false;
+                bool                      drawn = false;
+                bool                      whole = false;  // everything that belongs on it was on the GPU
+                std::uint64_t             key = 0;
+                RE::FormID                space = 0;
+                float                     u = 0.0f, v = 0.0f, half = 0.0f;  // the square it covers, across the light
+                float                     dir[3]{};
+                float                     low = 0.0f, high = -1.0f;  // the heights it was aimed at (HoldHeights)
+                float                     x[4]{}, y[4]{}, z[4]{};
+                float                     at = 0.0f;  // Now() it was drawn
+            } suns[2];
+            ID3D11VertexShader*       vsSun = nullptr;
+            ID3D11RasterizerState*    sunRaster = nullptr;
+            ID3D11SamplerState*       sunCmp = nullptr;
+            ID3D11Buffer*             sunVb = nullptr;
+            UINT                      sunCapacity = 0;
+            ID3D11DepthStencilState*  shadeDepth = nullptr;  // the corners': only where the stencil has it
+            ID3D11PixelShader*        psShade[2]{};          // [1]: of a multisampled picture. The corners and edges (any of these missing: none)
+            ID3D11BlendState*         shadeBlend = nullptr;
+            ID3D11Buffer*             shadeCb = nullptr;
             ID3D11DepthStencilState*  noDepth = nullptr;
             ID3D11BlendState*         fogBlend = nullptr;  // over the empty only: what is drawn stays (it was fogged as drawn)
             ID3D11Texture2D*          fogTex = nullptr;
@@ -3094,7 +4795,7 @@ float4 PS(VSOut i) : SV_Target
         {
             std::atomic_bool done = false;
             bool             ok = false;
-            ID3DBlob*        blobs[6]{};  // VS, PS, PSRoad, VSRoad, VSFog, PSFog
+            ID3DBlob*        blobs[9]{};  // VS, PS, PSRoad, VSRoad, VSFog, PSFog, PSShade, PSShadeMs, VSSun (the last three may be missing)
         };
         Compiled       compiled;
         std::once_flag compileOnce;
@@ -3110,12 +4811,13 @@ float4 PS(VSOut i) : SV_Target
                     if (!compile) {
                         logger::error("map 3d: d3dcompiler_47.dll not found");
                     }
-                    const char* stages[6][2] = { { "VS", "vs_5_0" }, { "PS", "ps_5_0" }, { "PSRoad", "ps_5_0" }, { "VSRoad", "vs_5_0" }, { "VSFog", "vs_5_0" }, { "PSFog", "ps_5_0" } };
-                    for (int i = 0; compiled.ok && i < 6; ++i) {
+                    const char* stages[9][2] = { { "VS", "vs_5_0" }, { "PS", "ps_5_0" }, { "PSRoad", "ps_5_0" }, { "VSRoad", "vs_5_0" }, { "VSFog", "vs_5_0" }, { "PSFog", "ps_5_0" }, { "PSShade", "ps_5_0" },
+                                             { "PSShadeMs", "ps_5_0" }, { "VSSun", "vs_5_0" } };
+                    for (int i = 0; compiled.ok && i < 9; ++i) {
                         ID3DBlob* errors = nullptr;
                         if (FAILED(compile(kShader, sizeof(kShader) - 1, "MapMesh", nullptr, nullptr, stages[i][0], stages[i][1], D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compiled.blobs[i], &errors))) {
                             logger::error("map 3d: shader {}: {}", stages[i][0], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
-                            compiled.ok = false;
+                            compiled.ok = i >= 6;  // the shadows: the map does without them
                         }
                         if (errors) {
                             errors->Release();
@@ -3126,6 +4828,8 @@ float4 PS(VSOut i) : SV_Target
                 }).detach();
             });
         }
+
+        GpuTimer gpuTimer;
 
         bool InitRenderer(ID3D11Device* a_device)
         {
@@ -3146,7 +4850,7 @@ float4 PS(VSOut i) : SV_Target
             }
             UINT quality = 0;
             if (SUCCEEDED(a_device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &quality)) && quality > 0) {
-                r.samples = 4;
+                r.samples = r.most = 4;
             }
             // a model's vertices (slot 0), its instances' rows and fade (slot 1, one a instance)
             const D3D11_INPUT_ELEMENT_DESC elements[]{
@@ -3166,8 +4870,15 @@ float4 PS(VSOut i) : SV_Target
                       SUCCEEDED(a_device->CreateVertexShader(blobs[4]->GetBufferPointer(), blobs[4]->GetBufferSize(), nullptr, &r.vsFog)) &&
                       SUCCEEDED(a_device->CreatePixelShader(blobs[5]->GetBufferPointer(), blobs[5]->GetBufferSize(), nullptr, &r.psFog));
             for (auto& b : blobs) {
-                b->Release();
-                b = nullptr;
+                if (b) {
+                    if (&b == &blobs[6] || &b == &blobs[7]) {
+                        a_device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &r.psShade[&b == &blobs[7] ? 1 : 0]);
+                    } else if (&b == &blobs[8]) {
+                        a_device->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &r.vsSun);
+                    }
+                    b->Release();
+                    b = nullptr;
+                }
             }
 
             D3D11_BUFFER_DESC cbDesc{ sizeof(Constants), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
@@ -3184,6 +4895,11 @@ float4 PS(VSOut i) : SV_Target
             ds.DepthEnable = TRUE;
             ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
             ds.DepthFunc = D3D11_COMPARISON_LESS;
+            // the stencil: 1 where what stands on the map is on top, 0 the land, water, grass
+            ds.StencilEnable = TRUE;
+            ds.StencilReadMask = ds.StencilWriteMask = 0xFF;
+            ds.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS };
+            ds.BackFace = ds.FrontFace;
             ok = ok && SUCCEEDED(a_device->CreateDepthStencilState(&ds, &r.depthState));
             D3D11_BLEND_DESC bd{};
             bd.RenderTarget[0].BlendEnable = FALSE;
@@ -3210,6 +4926,43 @@ float4 PS(VSOut i) : SV_Target
             fb.RenderTarget[0].BlendOp = fb.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
             fb.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
             ok = ok && SUCCEEDED(a_device->CreateBlendState(&fb, &r.fogBlend));
+            // the shadows': the picture times twice what is drawn, its opacity left alone
+            D3D11_BLEND_DESC sb{};
+            sb.RenderTarget[0].BlendEnable = TRUE;
+            sb.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_COLOR;
+            sb.RenderTarget[0].DestBlend = D3D11_BLEND_SRC_COLOR;
+            sb.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+            sb.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+            sb.RenderTarget[0].BlendOp = sb.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            sb.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            D3D11_BUFFER_DESC shadeDesc{ sizeof(ShadeConstants), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+            if (FAILED(a_device->CreateBlendState(&sb, &r.shadeBlend)) || FAILED(a_device->CreateBuffer(&shadeDesc, nullptr, &r.shadeCb))) {
+                logger::warn("map 3d: no corners darkened on this machine");
+            }
+            D3D11_DEPTH_STENCIL_DESC cd{};
+            cd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+            cd.StencilEnable = TRUE;
+            cd.StencilReadMask = 0xFF;
+            cd.FrontFace = { D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_EQUAL };
+            cd.BackFace = cd.FrontFace;
+            a_device->CreateDepthStencilState(&cd, &r.shadeDepth);
+            D3D11_RASTERIZER_DESC sr{};
+            sr.FillMode = D3D11_FILL_SOLID;
+            sr.CullMode = D3D11_CULL_NONE;
+            sr.DepthClipEnable = FALSE;  // what stands nearer to the sun than the map reaches still throws its shadow
+            sr.SlopeScaledDepthBias = 1.5f;
+            sr.DepthBiasClamp = 0.01f;
+            a_device->CreateRasterizerState(&sr, &r.sunRaster);
+            D3D11_SAMPLER_DESC sm{};
+            sm.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+            sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;  // off the map: lit
+            sm.BorderColor[0] = sm.BorderColor[1] = sm.BorderColor[2] = sm.BorderColor[3] = 1.0f;
+            sm.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+            sm.MaxLOD = D3D11_FLOAT32_MAX;
+            a_device->CreateSamplerState(&sm, &r.sunCmp);
+            if (!r.vsSun || !r.sunRaster || !r.sunCmp) {
+                logger::warn("map 3d: no shadows on this machine");
+            }
             D3D11_TEXTURE2D_DESC fd{};
             fd.Width = fd.Height = Fog::kTex;
             fd.MipLevels = fd.ArraySize = 1;
@@ -3262,6 +5015,263 @@ float4 PS(VSOut i) : SV_Target
             return ok;
         }
 
+        struct InstanceData
+        {
+            float row[3][4];
+            float extra[4];  // x: Now() it went on the map while it is still fading in (0: not fading), y: picked in the console, z: the game's distant land or water
+        };
+
+        // render thread: the cells round the character as the pictures' mask has them (bit 1: their own landscape is in, and all
+        // round them)
+        struct
+        {
+            std::int32_t                  x = 0, y = 0;
+            std::array<std::uint8_t, 1024> at{};
+        } cellMask;
+
+        // the parts of a model to draw: all of it, or - a distant block of objects - without the cells whose own things are in
+        template <class Draw>
+        void EachRange(const Model& a_m, Draw&& a_draw)
+        {
+            const auto gone = [](const CellRange& a_r) {
+                const int x = a_r.x - cellMask.x, y = a_r.y - cellMask.y;
+                return x >= 0 && x < 32 && y >= 0 && y < 32 && (cellMask.at[static_cast<std::size_t>(y * 32 + x)] & 1) != 0;
+            };
+            if (std::ranges::none_of(a_m.ranges, gone)) {
+                a_draw(0u, static_cast<UINT>(a_m.up.indices));
+                return;
+            }
+            UINT start = 0, count = 0;
+            for (const auto& part : a_m.ranges) {
+                if (gone(part)) {
+                    continue;
+                }
+                if (count > 0 && start + count != part.start) {
+                    a_draw(start, count);
+                    count = 0;
+                }
+                start = count > 0 ? start : part.start;
+                count += part.count;
+            }
+            if (count > 0) {
+                a_draw(start, count);
+            }
+        }
+
+        bool EnsureSun(ID3D11Device* a_device, Renderer::Sun& a_s, UINT a_size)
+        {
+            if (a_s.srv || a_s.failed) {
+                return a_s.srv != nullptr;
+            }
+            D3D11_TEXTURE2D_DESC d{ a_size, a_size, 1, 1, DXGI_FORMAT_R16_TYPELESS, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+            D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+            dv.Format = DXGI_FORMAT_D16_UNORM;
+            dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+            D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+            sv.Format = DXGI_FORMAT_R16_UNORM;
+            sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sv.Texture2D.MipLevels = 1;
+            a_s.failed = FAILED(a_device->CreateTexture2D(&d, nullptr, &a_s.tex)) || FAILED(a_device->CreateDepthStencilView(a_s.tex, &dv, &a_s.dsv)) ||
+                         FAILED(a_device->CreateShaderResourceView(a_s.tex, &sv, &a_s.srv));
+            a_s.size = a_size;
+            if (a_s.failed) {
+                logger::warn("map 3d: the shadows' map could not be made");
+                a_s.srv = nullptr;
+            }
+            return !a_s.failed;
+        }
+
+        // the heights a sun's map is aimed at, kept while they still do: turning the map changes a little what is on it, and
+        // the shadows would be drawn anew, their edges elsewhere, every few degrees
+        void HoldHeights(Renderer::Sun& a_s, RE::FormID a_space, float& a_low, float& a_high)
+        {
+            if (a_s.space != a_space || a_low < a_s.low || a_high > a_s.high || a_s.high - a_s.low > (a_high - a_low) * 2.0f + 1500.0f) {
+                const float room = 200.0f + (a_high - a_low) * 0.2f;
+                a_s.low = a_low - room;
+                a_s.high = a_high + room;
+            }
+            a_low = a_s.low;
+            a_high = a_s.high;
+        }
+
+        // (a_low .. a_high: the heights of what it shows - a place far over or under the character, looked at close, lies elsewhere
+        // in the light than the ground they stand on, and out of a square aimed at that would show as lit)
+        // the square of the light a view needs: false - the one drawn last covers it, and not far too coarsely
+        bool AimSun(const View& a_view, Renderer::Sun& a_s, float a_low, float a_high)
+        {
+            const auto& m = a_view.rows;
+            const float len0 = std::hypot(m[0][0], m[0][1], m[0][2]), len1 = std::hypot(m[1][0], m[1][1], m[1][2]);
+            if (len0 <= 0.0f || len1 <= 0.0f) {
+                return false;
+            }
+            // the point in the view's middle, at the height of what is there; how far the view reaches over it
+            const float st = std::hypot(m[1][0], m[1][1]) / len1, det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+            float       at[3]{ a_view.player.x, a_view.player.y, (a_low + a_high) * 0.5f };
+            const auto& kSunDir = a_view.sunDir;
+            if (st > 0.2f) {
+                const float a = -(m[0][2] * at[2] + m[0][3]), b = -(m[1][2] * at[2] + m[1][3]);
+                at[0] = (a * m[1][1] - b * m[0][1]) / det;
+                at[1] = (m[0][0] * b - m[1][0] * a) / det;
+            }
+            const float need = std::min(std::hypot(1.0f / len0, 1.0f / (len1 * std::max(st, 0.35f))), a_view.range * 1.5f) + 500.0f + std::min((a_high - a_low) * 0.6f, 8000.0f);
+            // across the light: u level, v up it
+            const float  flat = std::hypot(kSunDir[0], kSunDir[1]);
+            const float  u[3]{ -kSunDir[1] / flat, kSunDir[0] / flat, 0.0f };
+            const float  v[3]{ -kSunDir[2] * u[1], kSunDir[2] * u[0], flat };
+            const auto   along = [&](const float (&a_d)[3]) { return a_d[0] * at[0] + a_d[1] * at[1] + a_d[2] * at[2]; };
+            const float  cu = along(u), cv = along(v);
+            if (a_s.drawn && a_s.space == a_view.space && std::equal(std::begin(a_s.dir), std::end(a_s.dir), kSunDir) && std::max(std::abs(cu - a_s.u), std::abs(cv - a_s.v)) + need <= a_s.half && a_s.half <= need * 2.0f) {
+                return false;
+            }
+            // in steps, on whole texels: the shadows' edges stay as they are from one to the next
+            a_s.half = std::pow(1.2f, std::ceil(std::log(need * 1.2f) / std::log(1.2f)));
+            const float texel = 2.0f * a_s.half / static_cast<float>(a_s.size);
+            a_s.u = std::round(cu / texel) * texel;
+            a_s.v = std::round(cv / texel) * texel;
+            a_s.space = a_view.space;
+            std::copy(std::begin(kSunDir), std::end(kSunDir), a_s.dir);
+            const float deep = a_s.half + 8000.0f;
+            for (int i = 0; i < 3; ++i) {
+                a_s.x[i] = u[i] / a_s.half;
+                a_s.y[i] = v[i] / a_s.half;
+                a_s.z[i] = -kSunDir[i] / (2.0f * deep);
+            }
+            a_s.x[3] = -a_s.u / a_s.half;
+            a_s.y[3] = -a_s.v / a_s.half;
+            a_s.z[3] = 0.5f + along(kSunDir) / (2.0f * deep);
+            return true;
+        }
+
+        // what the sun sees of what throws shadows, drawn into its map (meshLock held; the constants up)
+        void DrawSun(ID3D11Device* a_device, ID3D11DeviceContext* a_context, const View& a_view, Renderer::Sun& a_s)
+        {
+            struct Batch
+            {
+                Model* model;
+                UINT   start, count;
+            };
+            static std::vector<std::uint32_t>      chosen;
+            static std::vector<Model*>             shown;
+            static std::vector<InstanceData>       data;
+            static std::vector<std::vector<Batch>> pages;
+            chosen.clear();
+            shown.clear();
+            for (auto& p : pages) {
+                p.clear();
+            }
+            a_s.whole = true;
+            const float least = 2.0f * a_s.half / static_cast<float>(a_s.size);  // smaller than two texels: no shadow
+            for (std::uint32_t slot = 1; slot < balls.size(); ++slot) {
+                const auto& b = balls[slot];
+                if (b.r < least || b.space != a_view.space || (b.distant && !a_view.distant) ||
+                    !(b.kind == kObjects || (b.kind == kPlants && a_view.plants) || (b.kind == kTrees && (b.distant ? a_view.farTrees : a_view.trees)))) {
+                    continue;
+                }
+                const float reach = 1.0f + b.r / a_s.half;
+                if (std::abs(a_s.x[0] * b.x + a_s.x[1] * b.y + a_s.x[2] * b.z + a_s.x[3]) > reach || std::abs(a_s.y[0] * b.x + a_s.y[1] * b.y + a_s.y[2] * b.z + a_s.y[3]) > reach) {
+                    continue;
+                }
+                const auto m = instances[slot].model;
+                if (!m || m->state == kFailed) {
+                    continue;
+                }
+                if (!m->up) {
+                    a_s.whole = false;
+                    continue;
+                }
+                if (m->chosen++ == 0) {
+                    shown.push_back(m);
+                }
+                chosen.push_back(slot);
+            }
+            UINT start = 0;
+            for (const auto m : shown) {
+                const auto page = static_cast<std::size_t>(m->up.page);
+                if (pages.size() <= page) {
+                    pages.resize(page + 1);
+                }
+                pages[page].push_back({ m, start, m->chosen });
+                m->start = start;
+                start += std::exchange(m->chosen, 0u);
+            }
+            data.resize(chosen.size());
+            for (const auto slot : chosen) {
+                const auto& in = instances[slot];
+                auto&       d = data[in.model->start++];
+                d = {};
+                std::memcpy(d.row, in.row, sizeof(d.row));
+                d.extra[2] = !balls[slot].distant ? 0.0f : in.model->ranges.empty() ? 1.0f : 2.0f;
+                d.extra[3] = balls[slot].kind == kObjects ? -1.0f : 0.0f;  // which of the cells' marks it goes by
+            }
+            if (data.size() > r.sunCapacity) {
+                if (r.sunVb) {
+                    r.sunVb->Release();
+                    r.sunVb = nullptr;
+                }
+                const UINT        capacity = static_cast<UINT>(std::max<std::size_t>(data.size() * 3 / 2, 2048));
+                D3D11_BUFFER_DESC id{ capacity * static_cast<UINT>(sizeof(InstanceData)), D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+                r.sunCapacity = SUCCEEDED(a_device->CreateBuffer(&id, nullptr, &r.sunVb)) ? capacity : 0;
+            }
+            a_context->ClearDepthStencilView(a_s.dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (data.empty() || !r.sunVb || FAILED(a_context->Map(r.sunVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                return;
+            }
+            std::memcpy(mapped.pData, data.data(), data.size() * sizeof(InstanceData));
+            a_context->Unmap(r.sunVb, 0);
+            const D3D11_VIEWPORT viewport{ 0.0f, 0.0f, static_cast<float>(a_s.size), static_cast<float>(a_s.size), 0.0f, 1.0f };
+            constexpr UINT       kStride = sizeof(float) * 3, kInstanceStride = sizeof(InstanceData), kOffset = 0;
+            a_context->RSSetViewports(1, &viewport);
+            a_context->RSSetState(r.sunRaster);
+            a_context->OMSetRenderTargets(0, nullptr, a_s.dsv);
+            a_context->OMSetBlendState(r.blend, nullptr, 0xFFFFFFFF);
+            a_context->OMSetDepthStencilState(r.depthState, 0);
+            a_context->IASetInputLayout(r.layout);
+            a_context->VSSetShader(r.vsSun, nullptr, 0);
+            a_context->VSSetShaderResources(2, 1, &r.landSrv);
+            a_context->PSSetShader(nullptr, nullptr, 0);
+            a_context->IASetVertexBuffers(1, 1, &r.sunVb, &kInstanceStride, &kOffset);
+            for (std::size_t p = 0; p < pages.size(); ++p) {
+                if (pages[p].empty()) {
+                    continue;
+                }
+                const auto& page = arena.Pages()[p];
+                a_context->IASetVertexBuffers(0, 1, &page.vb, &kStride, &kOffset);
+                a_context->IASetIndexBuffer(page.ib, DXGI_FORMAT_R32_UINT, 0);
+                for (const auto& b : pages[p]) {
+                    EachRange(*b.model, [&](UINT a_first, UINT a_count) {
+                        a_context->DrawIndexedInstanced(a_count, b.count, b.model->up.index + a_first, static_cast<INT>(b.model->up.vertex), b.start);
+                    });
+                }
+            }
+        }
+
+        // what the corners' pass needs to know of a view. False: seen edge on, nothing to work from
+        bool ShadeOf(const View& a_view, ShadeConstants& a_out)
+        {
+            const auto& m = a_view.rows;
+            // clip space back to the world: x and y
+            const float c[3][3]{ { m[1][1] * m[2][2] - m[1][2] * m[2][1], m[0][2] * m[2][1] - m[0][1] * m[2][2], m[0][1] * m[1][2] - m[0][2] * m[1][1] },
+                { m[1][2] * m[2][0] - m[1][0] * m[2][2], m[0][0] * m[2][2] - m[0][2] * m[2][0], m[0][2] * m[1][0] - m[0][0] * m[1][2] },
+                { 0.0f, 0.0f, 0.0f } };
+            const float det = m[0][0] * c[0][0] + m[0][1] * c[1][0] + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+            const float unit = std::hypot(m[2][0], m[2][1], m[2][2]);
+            const float px = std::hypot(m[0][0], m[0][1], m[0][2]) * static_cast<float>(a_view.width) * 0.5f;  // px a world unit
+            if (std::abs(det) < 1.0e-30f || unit <= 0.0f || px <= 0.0f) {
+                return false;
+            }
+            for (int i = 0; i < 3; ++i) {
+                a_out.toX[i] = c[0][i] / det;
+                a_out.toY[i] = c[1][i] / det;
+            }
+            a_out.toX[3] = -(a_out.toX[0] * m[0][3] + a_out.toX[1] * m[1][3] + a_out.toX[2] * m[2][3]);
+            a_out.toY[3] = -(a_out.toY[0] * m[0][3] + a_out.toY[1] * m[1][3] + a_out.toY[2] * m[2][3]);
+            a_out.cavity[0] = std::clamp(16.0f * px, 1.2f, 4.0f);
+            a_out.cavity[1] = a_out.cavity[0] / px;
+            a_out.cavity[2] = unit;
+            return true;
+        }
+
         bool EnsureTarget(ID3D11Device* a_device, Target& a_t, int a_w, int a_h)
         {
             if (a_t.srv && a_t.width == a_w && a_t.height == a_h) {
@@ -3278,13 +5288,30 @@ float4 PS(VSOut i) : SV_Target
             d.Usage = D3D11_USAGE_DEFAULT;
             d.BindFlags = D3D11_BIND_RENDER_TARGET;
             bool ok = SUCCEEDED(a_device->CreateTexture2D(&d, nullptr, &a_t.color)) && SUCCEEDED(a_device->CreateRenderTargetView(a_t.color, nullptr, &a_t.rtv));
-            d.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-            d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-            ok = ok && SUCCEEDED(a_device->CreateTexture2D(&d, nullptr, &a_t.depth));
+            // the depth, readable by the shadows where the machine can
+            d.Format = DXGI_FORMAT_R24G8_TYPELESS;
+            d.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+            if (ok && SUCCEEDED(a_device->CreateTexture2D(&d, nullptr, &a_t.depth))) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+                sd.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                sd.ViewDimension = ms ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+                sd.Texture2D.MipLevels = ms ? 0 : 1;
+                if (FAILED(a_device->CreateShaderResourceView(a_t.depth, &sd, &a_t.depthSrv))) {
+                    a_t.depthSrv = nullptr;
+                }
+            } else {
+                d.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+                ok = ok && SUCCEEDED(a_device->CreateTexture2D(&d, nullptr, &a_t.depth));
+            }
             D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
             dsv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
             dsv.ViewDimension = ms ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
             ok = ok && SUCCEEDED(a_device->CreateDepthStencilView(a_t.depth, &dsv, &a_t.dsv));
+            dsv.Flags = D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL;
+            if (!ok || FAILED(a_device->CreateDepthStencilView(a_t.depth, &dsv, &a_t.dsvRead))) {
+                a_t.dsvRead = nullptr;
+            }
             d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             d.SampleDesc.Count = 1;
             d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -3319,7 +5346,10 @@ float4 PS(VSOut i) : SV_Target
             ID3D11Buffer*             vsCb = nullptr;
             ID3D11Buffer*             psCb = nullptr;
             ID3D11Buffer*             psCb1 = nullptr;
-            ID3D11ShaderResourceView* psSrv[3]{};
+            ID3D11Buffer*             psCb2 = nullptr;
+            ID3D11ShaderResourceView* psSrv[6]{};
+            ID3D11ShaderResourceView* vsSrv = nullptr;
+            ID3D11SamplerState*       psSampler = nullptr;
             ID3D11RasterizerState*    raster = nullptr;
             D3D11_VIEWPORT            viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
             UINT                      viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -3346,7 +5376,10 @@ float4 PS(VSOut i) : SV_Target
                 c->VSGetConstantBuffers(0, 1, &vsCb);
                 c->PSGetConstantBuffers(0, 1, &psCb);
                 c->PSGetConstantBuffers(1, 1, &psCb1);
-                c->PSGetShaderResources(0, 3, psSrv);
+                c->PSGetConstantBuffers(2, 1, &psCb2);
+                c->PSGetShaderResources(0, 6, psSrv);
+                c->VSGetShaderResources(2, 1, &vsSrv);
+                c->PSGetSamplers(0, 1, &psSampler);
                 c->RSGetState(&raster);
                 c->RSGetViewports(&viewportCount, viewports);
                 c->OMGetRenderTargets(1, &rtv, &dsv);
@@ -3366,13 +5399,16 @@ float4 PS(VSOut i) : SV_Target
                 c->VSSetConstantBuffers(0, 1, &vsCb);
                 c->PSSetConstantBuffers(0, 1, &psCb);
                 c->PSSetConstantBuffers(1, 1, &psCb1);
-                c->PSSetShaderResources(0, 3, psSrv);
+                c->PSSetConstantBuffers(2, 1, &psCb2);
+                c->PSSetShaderResources(0, 6, psSrv);
+                c->VSSetShaderResources(2, 1, &vsSrv);
+                c->PSSetSamplers(0, 1, &psSampler);
                 c->RSSetState(raster);
                 c->RSSetViewports(viewportCount, viewports);
                 c->OMSetRenderTargets(1, &rtv, dsv);
                 c->OMSetBlendState(blend, blendFactor, sampleMask);
                 c->OMSetDepthStencilState(depth, stencilRef);
-                for (IUnknown* p : std::initializer_list<IUnknown*>{ layout, vb[0], vb[1], ib, vs, ps, gs, vsCb, psCb, psCb1, psSrv[0], psSrv[1], psSrv[2], raster, rtv, dsv, blend, depth }) {
+                for (IUnknown* p : std::initializer_list<IUnknown*>{ layout, vb[0], vb[1], ib, vs, ps, gs, vsCb, psCb, psCb1, psCb2, psSrv[0], psSrv[1], psSrv[2], psSrv[3], psSrv[4], psSrv[5], vsSrv, psSampler, raster, rtv, dsv, blend, depth }) {
                     if (p) {
                         p->Release();
                     }
@@ -3396,10 +5432,10 @@ float4 PS(VSOut i) : SV_Target
             const auto  plugin = SKSE::PluginDeclaration::GetSingleton();
             const auto& s = Settings::Map();
             logger::info("diagnostics: Detailed MiniMap {}, Skyrim {}; Community Shaders {}, ENB {}; uGridsToLoad {}; {}x MSAA; minimap {:.0f} px, range {:.0f} / {:.0f} "
-                         "inside, tilt {:.0f}, style {}, roads {}, water {}, local map {}",
+                         "inside, tilt {:.0f}, roads {}, water {}, local map {}",
                 plugin ? plugin->GetVersion().string() : "?", REL::Module::get().version().string(), GetModuleHandleW(L"CommunityShaders.dll") ? "yes" : "no",
                 std::filesystem::exists("enbseries.ini") ? "yes" : "no", grids ? grids->GetUnsignedInteger() : 0u, r.samples, s.minimapSize, s.minimapRange,
-                s.minimapRangeInside, s.minimapTilt, s.look.style, s.look.roads, s.look.water, s.localMap);
+                s.minimapRangeInside, s.minimapTilt, s.look.roads, s.look.water, s.localMap);
         }
 
         // the on-screen panel's numbers, once a second while the detailed log is on (main thread)
@@ -3422,8 +5458,20 @@ float4 PS(VSOut i) : SV_Target
                 st.workMax = static_cast<float>(live.workMax);
                 st.redraws = live.redraws.load();
                 st.reused = live.reused.load();
-                st.renderMs = st.redraws ? static_cast<float>(live.renderUs.load()) / 1000.0f / static_cast<float>(st.redraws) : 0.0f;
+                st.drawMs = static_cast<float>(live.drawUs.load()) / 1000.0f / frames;
+                st.drawMax = static_cast<float>(live.drawMaxUs.load()) / 1000.0f;
+                st.gpuTimed = gpuTimed;
+                st.gpuMs = static_cast<float>(live.gpuUs.load()) / 1000.0f / frames;
+                st.gpuMax = static_cast<float>(live.gpuMaxUs.load()) / 1000.0f;
+                st.gpuEach = static_cast<float>(live.gpuUs.load()) / 1000.0f / static_cast<float>(std::max(live.gpuPictures.load(), 1));
+                st.renderMs = static_cast<float>(live.renderUs.load()) / 1000.0f / frames;
                 st.renderMax = static_cast<float>(live.renderMaxUs.load()) / 1000.0f;
+                st.gpuSpriteMs = static_cast<float>(live.gpuSpriteUs.load()) / 1000.0f / frames;
+                st.gpuSpriteMax = static_cast<float>(live.gpuSpriteMaxUs.load()) / 1000.0f;
+                for (std::size_t i = 0; i < kParts; ++i) {
+                    st.taskMs[i] = static_cast<float>(live.parts[i].us.load()) / 1000.0f / frames;
+                    st.taskMax[i] = static_cast<float>(live.parts[i].maxUs.load()) / 1000.0f;
+                }
                 st.refsTaken = live.refs;
                 st.modelsMade = live.models;
                 st.uploads = live.uploads.load();
@@ -3446,18 +5494,20 @@ float4 PS(VSOut i) : SV_Target
                     for (const auto& [key, m] : models) {
                         ++st.models;
                         st.shared += (key & 1) ? 1 : 0;
-                        st.onGpu += m->vb ? 1 : 0;
+                        st.onGpu += m->up ? 1 : 0;
                         st.decoding += m->state == kDecoding ? 1 : 0;
-                        st.failed += m->state == kFailed ? 1 : 0;
-                        gpuBytes += m->bytes;
+                        st.failed += m->state == kFailed && m->kind != kGrass && m->kind != kLand ? 1 : 0;  // (grass: none grows there; land: there is none)
                         cpuBytes += sizeof(Model) + m->geo.verts.capacity() * sizeof(float) + m->geo.indices.capacity() * sizeof(std::uint32_t) +
                                     m->placed.capacity() * sizeof(std::uint32_t);
                     }
-                    gpuBytes += static_cast<std::size_t>(r.instanceCapacity) * 64 + roadVerts.size() * sizeof(float);
+                    gpuBytes = arena.Bytes() + static_cast<std::size_t>(r.instanceCapacity) * 64 + roadVerts.size() * sizeof(float);
                     std::size_t pictures = 0;
                     for (const auto& t : r.targets) {
                         // colour and depth multisampled, the resolved copy, the road mask
                         pictures += static_cast<std::size_t>(t.width) * static_cast<std::size_t>(t.height) * (8u * r.samples + 4u + 8u);
+                    }
+                    for (const auto& s : r.suns) {
+                        pictures += s.srv ? static_cast<std::size_t>(s.size) * s.size * 2 : 0;
                     }
                     st.gpuMB = static_cast<float>(gpuBytes) / 1048576.0f;
                     st.picturesMB = static_cast<float>(pictures) / 1048576.0f;
@@ -3473,15 +5523,21 @@ float4 PS(VSOut i) : SV_Target
                 }
                 st.cpuMB = static_cast<float>(cpuBytes) / 1048576.0f;
             }
-            {
+            if (!st.valid || seconds < 2.5f) {  // longer: a pause in it (a menu, a loading screen) - not a second's worth
                 std::scoped_lock guard(statsLock);
+                st.serial = liveStats.serial + 1;
                 liveStats = st;
             }
             live.since = now;
             live.frames = live.refs = live.models = live.passes = 0;
             live.updateMs = live.updateMax = live.workMs = live.workMax = 0.0;
             live.redraws = live.reused = live.uploads = 0;
-            live.renderUs = live.renderMaxUs = 0;
+            live.renderUs = live.renderMaxUs = live.drawUs = live.drawMaxUs = live.gpuUs = live.gpuMaxUs = 0;
+            live.gpuPictures = 0;
+            live.gpuSpriteUs = live.gpuSpriteMaxUs = 0;
+            for (auto& p : live.parts) {
+                p.us = p.maxUs = 0;
+            }
         }
 
         // the detailed log: the biggest things on the map round the character, as decoded (the model's extent placed by its
@@ -3541,7 +5597,7 @@ float4 PS(VSOut i) : SV_Target
                 const char* model = ref ? ModelOf(ref) : nullptr;
                 return std::format("\n    {:08X} '{}' mesh '{}' ({}): decoded x {:.0f}..{:.0f} y {:.0f}..{:.0f} z {:.0f}..{:.0f}, the game's bound x {:.0f}..{:.0f} y {:.0f}..{:.0f} z {:.0f}..{:.0f} "
                                    "- {:.1f} times its bound's area",
-                    a_b.owner, model ? model : "-", a_b.from, a_b.kind == kLand ? "landscape" : a_b.kind == kWater ? "water" : "objects", a_b.box[0], a_b.box[3], a_b.box[1], a_b.box[4],
+                    a_b.owner, model ? model : "-", a_b.from, a_b.kind == kLand ? "landscape" : a_b.kind == kWater ? "water" : a_b.kind >= kTrees ? "what grows" : "objects", a_b.box[0], a_b.box[3], a_b.box[1], a_b.box[4],
                     a_b.box[2], a_b.box[5], a_b.bound[0], a_b.bound[3], a_b.bound[1], a_b.bound[4], a_b.bound[2], a_b.bound[5], a_b.ratio);
             };
             std::string text = std::format("map 3d: round the character ({:.0f} {:.0f} {:.0f}), {} things on the map; the biggest as decoded:", at.x, at.y, at.z, all.size());
@@ -3681,13 +5737,11 @@ float4 PS(VSOut i) : SV_Target
             r.probePending = true;
         }
 
+        float reportAfter = 0.0f;  // seconds of map updates the report has not heard of
+
         // the detailed log: every 10 seconds what the map cost and did
         void Report(float a_delta)
         {
-            if (!Settings::Map().debugLog) {
-                perf.since = 0.0f;
-                return;
-            }
             if (!perf.environment) {
                 perf.environment = true;
                 LogEnvironment();
@@ -3708,9 +5762,9 @@ float4 PS(VSOut i) : SV_Target
                 }
                 for (const auto& [key, m] : models) {
                     shared += (key & 1) ? 1 : 0;
-                    onGpu += m->vb ? 1 : 0;
+                    onGpu += m->up ? 1 : 0;
                     waiting += m->state == kDecoding ? 1 : 0;
-                    failed += m->state == kFailed ? 1 : 0;
+                    failed += m->state == kFailed && m->kind != kGrass && m->kind != kLand ? 1 : 0;  // (grass: none grows there; land: there is none)
                     bytes += m->bytes;
                 }
                 queued = jobs.size() + inFlight.size();
@@ -3718,12 +5772,32 @@ float4 PS(VSOut i) : SV_Target
             const int   renders = perf.renders.exchange(0), redraws = perf.redraws.exchange(0), uploads = perf.uploads.exchange(0);
             const auto  renderUs = perf.renderUs.exchange(0), renderMaxUs = perf.renderMaxUs.exchange(0);
             const float frames = static_cast<float>(std::max(perf.frames, 1));
-            logger::info("perf: {:.0f} s, {} frames ({:.0f} fps): minimap update {:.2f} ms a frame (max {:.2f}), gathering {:.2f} ms a frame (max {:.2f}); "
-                         "{} references taken, {} models made, {} sweeps; pictures drawn in {} of {} frames, {:.2f} ms CPU each (max {:.2f}), {} models sent up; "
-                         "{} placed ({}k triangles), {} models ({} shared, {} on the GPU, {} MB, {} being read, {} failed), GPU reads waiting {}",
-                perf.since, perf.frames, frames / perf.since, perf.mainMs / frames, perf.mainMax, perf.workMs / frames, perf.workMax, perf.refs, perf.models, perf.passes,
-                redraws, renders, redraws ? renderUs / 1000.0 / redraws : 0.0, renderMaxUs / 1000.0, uploads, placed, triangles / 1000, models.size(), shared, onGpu,
-                bytes >> 20, waiting, failed, queued);
+            const auto  drawUs = perf.drawUs.exchange(0), drawMaxUs = perf.drawMaxUs.exchange(0), gpuUs = perf.gpuUs.exchange(0), gpuMaxUs = perf.gpuMaxUs.exchange(0);
+            const int   gpuPictures = perf.gpuPictures.exchange(0);
+            const float frameMs = perf.since * 1000.0f / frames;
+            const auto   spriteUs = perf.gpuSpriteUs.exchange(0), spriteMaxUs = perf.gpuSpriteMaxUs.exchange(0), chooseUs = perf.chooseUs.exchange(0);
+            const double cpuMs = perf.mainMs / frames + drawUs / 1000.0 / frames, gpuMs = (gpuUs + spriteUs) / 1000.0 / frames;
+            std::string  tasks;
+            constexpr const char* kNames[kParts]{ "icons", "quests", "paths", "roads", "fog", "laying the map out", "putting icons and text together", "sending them", "new models to the GPU", "settling", "cells", "water", "distant land and water", "references", "the log itself (not counted above)" };
+            for (std::size_t i = 0; i < kParts; ++i) {
+                tasks += std::format("{}{} {:.3f} (max {:.2f})", i ? ", " : "", kNames[i], perf.parts[i].us.exchange(0) / 1000.0 / frames, perf.parts[i].maxUs.exchange(0) / 1000.0);
+            }
+            logger::info("perf: {:.0f} s, {} frames, {:.0f} fps, {:.1f} ms a frame\n"
+                         "    CPU  {:.2f} ms a frame ({:.1f}%): update {:.2f} (max {:.2f}), the gathering in it {:.2f} (max {:.2f}); drawing {:.2f} (max {:.2f}), a picture {:.2f} (max {:.2f}), "
+                         "{:.2f} of it choosing the meshes, {} draw calls\n"
+                         "    of the CPU, ms a frame: {}\n"
+                         "    GPU  {}; {} models, {} MB, {} sent up, {} reads waiting\n"
+                         "    pictures: {} drawn, {} shown again\n"
+                         "    work: {} references taken, {} let go with their cells, {} models made, {} sweeps\n"
+                         "    map: {} placed ({}k triangles), {} models ({} shared, {} being read, {} failed); grass on {} landscape blocks, none on {}; cells with no grass in their textures {}, with no land data {}",
+                perf.since, perf.frames, frames / perf.since, frameMs, cpuMs, cpuMs / frameMs * 100.0, perf.mainMs / frames, perf.mainMax, perf.workMs / frames, perf.workMax,
+                drawUs / 1000.0 / frames, drawMaxUs / 1000.0, redraws ? renderUs / 1000.0 / redraws : 0.0, renderMaxUs / 1000.0, redraws ? chooseUs / 1000.0 / redraws : 0.0,
+                perf.drawCalls.load(), tasks,
+                gpuTimed ? std::format("{:.2f} ms a frame ({:.1f}%): a picture {:.2f} (max {:.2f}), {} measured; the icons, the frame and the text {:.3f} a frame (max {:.2f})", gpuMs,
+                               gpuMs / frameMs * 100.0, gpuPictures ? gpuUs / 1000.0 / gpuPictures : 0.0, gpuMaxUs / 1000.0, gpuPictures, spriteUs / 1000.0 / frames, spriteMaxUs / 1000.0) :
+                           std::string("not measured"),
+                onGpu, bytes >> 20, uploads, queued, redraws, renders - redraws, perf.refs, perf.left, perf.models, perf.passes, placed, triangles / 1000, models.size(), shared, waiting, failed,
+                grassy.load(), bare.load(), unGrassed.load(), groundless.load());
             logger::info("fog (gpu): texture {}; pictures with the fog {}, without {}; drawn with it {}, {} uploads; the window: space {:08X}, square {} {} at {:.0f} units, version {}; "
                          "the square under the character ({} {}): sent up {}, the GPU holds {} (-1 not read yet, -2 outside the window)",
                 r.fogTex ? "made" : "MISSING", fogDiag.wanted.exchange(0), fogDiag.off.exchange(0), fogDiag.drawn.exchange(0), fogDiag.uploads.exchange(0), r.fogWindow.space,
@@ -3738,7 +5812,7 @@ float4 PS(VSOut i) : SV_Target
             }
             LogBiggest();
             perf.since = 0.0f;
-            perf.frames = perf.refs = perf.models = perf.passes = 0;
+            perf.frames = perf.refs = perf.models = perf.passes = perf.left = 0;
             perf.mainMs = perf.mainMax = perf.workMs = perf.workMax = 0.0;
         }
     }
@@ -3749,14 +5823,61 @@ float4 PS(VSOut i) : SV_Target
         return liveStats;
     }
 
-    void NoteFrame(float a_ms)
+    void NoteDraw(float a_ms, bool a_local)
     {
-        perf.mainMs += a_ms;
-        perf.mainMax = std::max(perf.mainMax, static_cast<double>(a_ms));
+        const auto us = static_cast<std::int64_t>(a_ms * 1000.0f);
+        live.drawUs += us;
+        Raise(live.drawMaxUs, us);
+        if (!a_local) {
+            perf.drawUs += us;
+            Raise(perf.drawMaxUs, us);
+        }
+    }
+
+    bool Timing()
+    {
+        return Settings::Map().debugLog;
+    }
+
+    void NoteTask(Task a_task, float a_ms, bool a_local)
+    {
+        const auto us = static_cast<std::int64_t>(a_ms * 1000.0f);
+        live.parts[static_cast<std::size_t>(a_task)].Add(us);
+        if (!a_local) {
+            perf.parts[static_cast<std::size_t>(a_task)].Add(us);
+        }
+    }
+
+    void NoteGpu(std::int64_t a_us, bool a_local)
+    {
+        live.gpuSpriteUs += a_us;
+        Raise(live.gpuSpriteMaxUs, a_us);
+        if (!a_local) {
+            perf.gpuSpriteUs += a_us;
+            Raise(perf.gpuSpriteMaxUs, a_us);
+        }
+    }
+
+    void NoteFrame(float a_ms, bool a_local)
+    {
+        const auto aside = static_cast<float>(std::exchange(asideMs, 0.0));
+        a_ms = std::max(a_ms - aside, 0.0f);
+        if (!a_local) {
+            perf.mainMs += a_ms;
+            perf.mainMax = std::max(perf.mainMax, static_cast<double>(a_ms));
+        }
         ++live.frames;
         live.updateMs += a_ms;
         live.updateMax = std::max(live.updateMax, static_cast<double>(a_ms));
-        TakeLive();
+        {
+            // the numbers themselves cost: thousands of things counted and sorted. Kept out of what the map takes
+            const auto from = std::chrono::steady_clock::now();
+            if (const float passed = std::exchange(reportAfter, 0.0f); passed > 0.0f) {
+                Report(passed);
+            }
+            TakeLive();
+            NoteTask(Task::kLog, static_cast<float>(MsSince(from)) + aside, a_local);
+        }
         if (a_ms > 8.0f) {
             logger::info("perf: a slow minimap update, {:.1f} ms", a_ms);
         }
@@ -3793,6 +5914,11 @@ float4 PS(VSOut i) : SV_Target
         ListenForLoads();
         {
             std::scoped_lock guard(meshLock);
+            if (allShown != s.look.highQuality) {
+                allShown = s.look.highQuality;
+                DropAllGeometry();  // everything read again
+                logger::info("map 3d: high quality {}", allShown ? "on: the small things too" : "off");
+            }
             graveyard.clear();  // shapes the render thread is done with
         }
         Work(a_player, space);
@@ -3800,13 +5926,18 @@ float4 PS(VSOut i) : SV_Target
         const bool outdoors = cell && !cell->IsInteriorCell();
         // the roads: a few times a second (a cell's navmesh comes in a moment after the cell), a bit farther than the
         // map shows
-        if (s.look.roads && (sinceRoads += a_delta) >= kRoadsEvery) {
-            sinceRoads = 0.0f;
-            HarvestRoads(a_player, space, a_radius * 1.25f + kCellSize * 0.5f);
+        {
+            const TaskTimer timed{ Task::kRoads };
+            if (s.look.roads && (sinceRoads += a_delta) >= kRoadsEvery) {
+                sinceRoads = 0.0f;
+                HarvestRoads(a_player, space, a_radius * 1.25f + kCellSize * 0.5f);
+            }
+            PublishRoadMesh(space, s.look.roads && outdoors);
         }
-        PublishRoadMesh(space, s.look.roads && outdoors);
         mapSpace = space;
-        Report(a_delta);
+        if (s.debugLog) {
+            reportAfter += a_delta;  // reported once this update is measured (NoteFrame)
+        }
     }
 
     RE::FormID CurrentSpace()
@@ -3833,8 +5964,10 @@ float4 PS(VSOut i) : SV_Target
         StartCompile();
     }
 
-    void* Render(const View& a_view)
+    void* Render(const View& a_shown, float (&a_uv)[6])
     {
+        const View a_view = Widened(a_shown);
+        Fresh(a_shown, a_view, a_uv);
         const auto device = reinterpret_cast<ID3D11Device*>(RE::BSGraphics::Renderer::GetDevice());
         const auto data = RE::BSGraphics::Renderer::GetRendererDataSingleton();
         const auto context = data ? reinterpret_cast<ID3D11DeviceContext*>(data->context) : nullptr;
@@ -3847,10 +5980,41 @@ float4 PS(VSOut i) : SV_Target
         if (!r.ready) {
             return nullptr;
         }
+        Stream(device, context);
         const auto renderStart = std::chrono::steady_clock::now();
+        gpuTimer.Collect(context, [](std::int64_t a_us, bool a_local) {
+            gpuTimed = true;
+            live.gpuUs += a_us;
+            ++live.gpuPictures;
+            Raise(live.gpuMaxUs, a_us);
+            if (!a_local) {
+                perf.gpuUs += a_us;
+                ++perf.gpuPictures;
+                Raise(perf.gpuMaxUs, a_us);
+            }
+        });
+        if (const UINT samples = a_view.smooth ? r.most : 1; samples != r.samples) {
+            r.samples = samples;
+            for (auto& target : r.targets) {
+                target.Release();
+            }
+        }
         auto&      t = r.targets[std::clamp(a_view.slot, 0, 1)];
         if (!EnsureTarget(device, t, a_view.width, a_view.height)) {
             return nullptr;
+        }
+
+        // walking and turning, the last picture again, turned, zoomed and moved as the ground was, and a new one some 25 times
+        // a second (what the fog, a fade or a cell just loaded changes waits as little)
+        {
+            const auto clock = std::chrono::steady_clock::now();
+            if (t.drawn && clock - t.lastLook < std::chrono::milliseconds(30) && StandsFor(t.lastView, a_shown, a_view, t.tall, a_uv)) {
+                ++perf.renders;
+                ++live.reused;
+                return t.srv;
+            }
+            Fresh(a_shown, a_view, a_uv);
+            t.lastLook = clock;
         }
 
         // the road triangles: up again when they change (a cell's roads come in, another world space)
@@ -3872,32 +6036,6 @@ float4 PS(VSOut i) : SV_Target
                 r.roadUploaded = roadVersion;
             }
         }
-
-        // which instances this picture draws: of this space, in range of the character, on the picture and, for objects,
-        // bigger than a pixel
-        const auto visible = [&](const Instance& a_in) {
-            const auto m = a_in.model;
-            if (a_in.space != a_view.space || !m || m->state == kFailed || (!a_view.distant && (a_in.owner == kLodLand || a_in.owner == kLodWater)) || (m->kind == kWater && (a_view.water[3] < 0.5f || a_view.under[1] >= 0.99f))) {
-                return false;
-            }
-            const auto& b = a_in.box;
-            const float nx = std::clamp(a_view.player.x, b[0], b[3]) - a_view.player.x;
-            const float ny = std::clamp(a_view.player.y, b[1], b[4]) - a_view.player.y;
-            if (nx * nx + ny * ny > a_view.range * a_view.range) {
-                return false;
-            }
-            const float c[3]{ (b[0] + b[3]) * 0.5f, (b[1] + b[4]) * 0.5f, (b[2] + b[5]) * 0.5f };
-            const float h[3]{ (b[3] - b[0]) * 0.5f, (b[4] - b[1]) * 0.5f, (b[5] - b[2]) * 0.5f };
-            const auto& w = a_view.rows;
-            const float cx = w[0][0] * c[0] + w[0][1] * c[1] + w[0][2] * c[2] + w[0][3];
-            const float cy = w[1][0] * c[0] + w[1][1] * c[1] + w[1][2] * c[2] + w[1][3];
-            const float ex = std::abs(w[0][0]) * h[0] + std::abs(w[0][1]) * h[1] + std::abs(w[0][2]) * h[2];
-            const float ey = std::abs(w[1][0]) * h[0] + std::abs(w[1][1]) * h[1] + std::abs(w[1][2]) * h[2];
-            if (std::abs(cx) - ex > 1.0f || std::abs(cy) - ey > 1.0f) {
-                return false;  // off the picture
-            }
-            return m->kind != kObjects || ex * a_view.width >= 1.0f || ey * a_view.height >= 1.0f;  // under a pixel across: not drawn
-        };
 
         // the fog of war round the character: up where it changed (the window moved: all of it)
         // the detailed log: what the pictures did with the fog
@@ -3935,10 +6073,13 @@ float4 PS(VSOut i) : SV_Target
             add(&a_view.rows[0][0], 16);
             const float values[]{ a_view.player.x, a_view.player.y, a_view.player.z, a_view.cut, a_view.cutObjects ? 1.0f : 0.0f, a_view.range, a_view.fadeTime };
             add(values, std::size(values));
-            for (const auto* a : { a_view.ground, a_view.geometry, a_view.lines, a_view.shade, a_view.occluder, a_view.occluder2, a_view.roads, a_view.water, a_view.under, a_view.fog }) {
+            for (const auto* a : { a_view.ground, a_view.geometry, a_view.lines, a_view.shade, a_view.occluder, a_view.occluder2, a_view.roads, a_view.water, a_view.under, a_view.fog, a_view.leaves }) {
                 add(a, 4);
             }
-            key.insert(key.end(), { static_cast<std::uint32_t>(a_view.width), static_cast<std::uint32_t>(a_view.height), a_view.space, r.roadUploaded, a_view.distant ? 1u : 0u });
+            key.insert(key.end(), { static_cast<std::uint32_t>(a_view.width), static_cast<std::uint32_t>(a_view.height), a_view.space, r.roadUploaded,
+                                    (a_view.distant ? 1u : 0u) | (a_view.trees ? 2u : 0u) | (a_view.farTrees ? 4u : 0u) | (a_view.plants ? 8u : 0u) | (a_view.grass ? 16u : 0u) | (a_view.sun ? 32u : 0u) });
+            add(a_view.sunDir, 3);
+            add(&a_view.night, 1);
             if (fogOn) {
                 key.insert(key.end(), { static_cast<std::uint32_t>(r.fogWindow.version), static_cast<std::uint32_t>(r.fogWindow.ox), static_cast<std::uint32_t>(r.fogWindow.oy),
                                         std::bit_cast<std::uint32_t>(a_view.fogNoise) });
@@ -3946,65 +6087,29 @@ float4 PS(VSOut i) : SV_Target
         }
 
         // per model the instances drawn (the GPU's copy of a model made here first, a frame's budget of bytes)
-        struct InstanceData
-        {
-            float row[3][4];
-            float extra[4];  // x: Now() it went on the map while it is still fading in (0: not fading), y: picked in the console, z: the game's distant land or water
-        };
         struct Batch
         {
             Model* model;
             UINT   start = 0, count = 0;
         };
-        std::vector<InstanceData>        drawn;
-        std::vector<Batch>               batches[kKinds];
-        std::unique_lock                 guard(meshLock);
-        for (const auto object : releaseQueue) {
-            object->Release();
+        static std::vector<InstanceData>       drawn;  // render thread only: kept for their room
+        static std::vector<std::vector<Batch>> batches[kKinds];  // ...by the page (Arena) their models are in
+        drawn.clear();
+        for (auto& kind : batches) {
+            for (auto& page : kind) {
+                page.clear();
+            }
         }
-        releaseQueue.clear();
-        ReadBack(device, context);
+        std::unique_lock                 guard(meshLock);
+        arena.Trim();
         const float now = Now();
         const float fadeTime = std::max(a_view.fadeTime, 0.01f);
         bool        settled = true;
-        {
-            std::size_t sent = 0;
-            for (auto& [mkey, m] : models) {
-                if (m->state != kReady || m->vb || m->placed.empty()) {
-                    continue;
-                }
-                const std::size_t bytes = m->geo.verts.size() * sizeof(float) + m->geo.indices.size() * sizeof(std::uint32_t);
-                if (sent > 0 && sent + bytes > kUploadBytes) {
-                    settled = false;  // the rest next frame
-                    break;
-                }
-                D3D11_BUFFER_DESC      vd{ static_cast<UINT>(m->geo.verts.size() * sizeof(float)), D3D11_USAGE_IMMUTABLE, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0 };
-                D3D11_SUBRESOURCE_DATA vdata{ m->geo.verts.data(), 0, 0 };
-                D3D11_BUFFER_DESC      idesc{ static_cast<UINT>(m->geo.indices.size() * sizeof(std::uint32_t)), D3D11_USAGE_IMMUTABLE, D3D11_BIND_INDEX_BUFFER, 0, 0, 0 };
-                D3D11_SUBRESOURCE_DATA idata{ m->geo.indices.data(), 0, 0 };
-                if (FAILED(device->CreateBuffer(&vd, &vdata, &m->vb)) || FAILED(device->CreateBuffer(&idesc, &idata, &m->ib))) {
-                    for (auto& p : { &m->vb, &m->ib }) {
-                        if (*p) {
-                            (*p)->Release();
-                            *p = nullptr;
-                        }
-                    }
-                    m->state = kFailed;
-                    logger::warn("map 3d: could not upload a model ({} triangles)", m->triangles);
-                    continue;
-                }
-                sent += bytes;
-                m->bytes = bytes;
-                m->geo = {};  // the GPU has it now
-                ++perf.uploads;
-                ++live.uploads;
-                ++geometryVersion;
-            }
-        }
+        bool        nearGrass = true;  // tufts; false: clumps, seen from afar
         // the same view of the same map as last time, nothing fading in or waiting to go up: the last picture again
         // (not even the instances looked over)
         const std::uint64_t version = geometryVersion.load();
-        if (t.drawn && t.lastSettled && settled && version == t.lastSig && key == t.lastKey) {
+        if (t.drawn && t.lastSettled && version == t.lastSig && key == t.lastKey) {
             guard.unlock();
             ++perf.renders;
             ++live.reused;
@@ -4013,49 +6118,123 @@ float4 PS(VSOut i) : SV_Target
             }
             return t.srv;
         }
-        // per model its instances on this picture (a model keeps the list of its own: drawn together, nothing sorted)
-        for (const auto& [mkey, owned] : models) {
-            const auto m = owned.get();
-            if (m->placed.empty() || m->state == kFailed) {
-                continue;
-            }
-            Batch b{ m, static_cast<UINT>(drawn.size()), 0 };
-            for (const auto slot : m->placed) {
-                auto& in = instances[slot];
-                if (!visible(in)) {
+        const auto chooseStart = std::chrono::steady_clock::now();
+        // which instances this picture draws: of this space, in range of the character, on the picture and, for objects, bigger
+        // than a pixel - by their bounds alone, one after another in memory; then each model's put together
+        static std::vector<std::uint32_t> chosen;
+        static std::vector<Model*>        shown;
+        chosen.clear();
+        shown.clear();
+        {
+            const auto& w = a_view.rows;
+            const float wide = std::abs(w[0][0]) + std::abs(w[0][1]) + std::abs(w[0][2]), tall = std::abs(w[1][0]) + std::abs(w[1][1]) + std::abs(w[1][2]);
+            const float width = static_cast<float>(a_view.width), height = static_cast<float>(a_view.height), reach = a_view.range * a_view.range;
+            const bool  water = a_view.water[3] >= 0.5f && a_view.under[1] < 0.99f;
+            // by kind (last: the distant trees); grass only while even a clump is more than a speck
+            const float scale = std::hypot(w[0][0], w[0][1], w[0][2]) * width * 0.5f;  // px a world unit
+            nearGrass = scale * 88.0f > 3.5f;
+            const float lean = std::min(std::abs(w[1][2]) / std::max(std::hypot(w[1][0], w[1][1]), 1.0e-9f), 4.0f);
+            const auto  world = RE::TESForm::LookupByID<RE::TESWorldSpace>(a_view.space);
+            const bool  cityWorld = world && world->parentWorld;
+            const bool  wanted[kKinds + 1]{ true, true, water, a_view.trees, a_view.plants, a_view.grass && scale * 270.0f > 1.5f, a_view.farTrees };
+            for (std::uint32_t slot = 1; slot < balls.size(); ++slot) {
+                const auto& b = balls[slot];
+                if (b.r < 0.0f || b.space != a_view.space || (b.distant && !a_view.distant) || !wanted[b.distant && b.kind == kTrees ? kKinds : std::min<std::uint32_t>(b.kind, kKinds - 1)]) {
                     continue;
                 }
-                if (!m->vb) {
-                    settled = false;  // not up yet: drawn once it is
-                    break;
-                }
-                if (in.shownAt <= 0.0f) {
-                    in.shownAt = std::max(now, 1.0e-3f);
-                }
-                InstanceData d{};
-                std::memcpy(d.row, in.row, sizeof(d.row));
-                if (now - in.shownAt < fadeTime) {
-                    d.extra[0] = in.shownAt;
-                    settled = false;
-                }
-                if (in.owner != 0 && in.owner == highlighted.load()) {
-                    d.extra[1] = 1.0f;
-                }
-                if (in.owner == kLodLand || in.owner == kLodWater) {
-                    d.extra[2] = 1.0f;
-                    if (in.model->kind == kLand) {
-                        // a block's level by its size (4, 8, 16, 32 cells across): a coarser one lies lower
-                        const float half = (in.box[3] - in.box[0]) * 0.5f;
-                        d.extra[3] = half < 20000.0f ? 1.0f : half < 40000.0f ? 2.5f : half < 75000.0f ? 5.0f : 10.0f;
+                if (b.kind == kWater && cityWorld && b.z < a_view.player.z - 6000.0f) {
+                    // the sea's level deep below a city: not where there is no landscape at all, or all of it lies far over it
+                    // (seen from the side, past the edge of the land, it would show)
+                    const auto cell = static_cast<std::uint64_t>(b.space) << 32 | CellKey(static_cast<std::int32_t>(std::floor(b.x / kCellSize)), static_cast<std::int32_t>(std::floor(b.y / kCellSize)));
+                    const auto low = landLow.find(cell);
+                    if (low != landLow.end() ? low->second > b.z + 500.0f : emptyCells.contains(cell)) {
+                        continue;
                     }
                 }
-                drawn.push_back(d);
-                ++b.count;
+                // (seen at a slant, what lies lower or higher than the character shows from further off)
+                const float off = b.r + std::abs(b.z - a_view.player.z) * lean;
+                const float nx = std::max(std::abs(b.x - a_view.player.x) - off, 0.0f), ny = std::max(std::abs(b.y - a_view.player.y) - off, 0.0f);
+                const float ex = wide * b.r, ey = tall * b.r;
+                if (nx * nx + ny * ny > reach || std::abs(w[0][0] * b.x + w[0][1] * b.y + w[0][2] * b.z + w[0][3]) - ex > 1.0f ||
+                    std::abs(w[1][0] * b.x + w[1][1] * b.y + w[1][2] * b.z + w[1][3]) - ey > 1.0f || ((b.kind == kObjects || b.kind == kPlants || (b.kind == kTrees && !b.distant)) && ex * width < 1.0f && ey * height < 1.0f)) {
+                    continue;
+                }
+                const auto m = instances[slot].model;
+                if (!m || m->state == kFailed) {
+                    continue;
+                }
+                if (!m->up) {
+                    settled = false;  // not up yet: drawn once it is
+                    continue;
+                }
+                if (m->chosen++ == 0) {
+                    shown.push_back(m);
+                }
+                chosen.push_back(slot);
             }
-            if (b.count) {
-                batches[std::clamp(m->kind, 0, kKinds - 1)].push_back(b);
+            UINT start = 0;
+            for (const auto m : shown) {
+                auto&      kind = batches[std::clamp(m->kind, 0, kKinds - 1)];
+                const auto page = static_cast<std::size_t>(m->up.page);
+                if (kind.size() <= page) {
+                    kind.resize(page + 1);
+                }
+                kind[page].push_back({ m, start, m->chosen });
+                m->start = start;
+                start += std::exchange(m->chosen, 0u);
+            }
+            drawn.resize(chosen.size());
+        }
+        float low = a_view.player.z, high = low;
+        {
+            static std::vector<float> heights;
+            // the heights of what lies about the view's middle, but for the odd ones
+            heights.clear();
+            for (const auto slot : chosen) {
+                const auto& b = balls[slot];
+                const auto& w = a_view.rows;
+                if (b.kind != kWater && std::abs(w[0][0] * b.x + w[0][1] * b.y + w[0][2] * b.z + w[0][3]) < 1.0f && std::abs(w[1][0] * b.x + w[1][1] * b.y + w[1][2] * b.z + w[1][3]) < 1.0f) {
+                    heights.push_back(b.z);
+                }
+            }
+            if (heights.size() >= 4) {
+                const auto at = [&](std::size_t a_n) {
+                    std::ranges::nth_element(heights, heights.begin() + static_cast<std::ptrdiff_t>(a_n));
+                    return heights[a_n];
+                };
+                low = at(heights.size() / 20);
+                high = at(heights.size() - 1 - heights.size() / 20);
+            }
+            t.tall = std::max({ 300.0f, high - a_view.player.z, a_view.player.z - low });
+        }
+        for (const auto slot : chosen) {
+            auto& in = instances[slot];
+            if (in.shownAt <= 0.0f) {
+                in.shownAt = std::max(now, 1.0e-3f);
+            }
+            auto& d = drawn[in.model->start++];
+            d = {};
+            std::memcpy(d.row, in.row, sizeof(d.row));
+            if (now - in.shownAt < fadeTime) {
+                d.extra[0] = in.shownAt;
+                settled = false;
+            }
+            if (in.owner != 0 && in.owner == highlighted.load()) {
+                d.extra[1] = 1.0f;
+            }
+            if (in.tint) {
+                d.extra[3] = -static_cast<float>(in.tint);
+            }
+            if (in.owner == kLodLand || in.owner == kLodWater || in.owner == kLodTrees) {
+                d.extra[2] = in.model->ranges.empty() ? 1.0f : 2.0f;  // 2: cell by cell (EachRange), nothing for the shader to leave out
+                if (in.model->kind == kLand) {
+                    // a block's level by its size (4, 8, 16, 32 cells across): a coarser one lies lower
+                    const float half = (in.box[3] - in.box[0]) * 0.5f;
+                    d.extra[3] = half < 20000.0f ? 1.0f : half < 40000.0f ? 2.5f : half < 75000.0f ? 5.0f : 10.0f;
+                }
             }
         }
+        perf.chooseUs += static_cast<std::int64_t>(MsSince(chooseStart) * 1000.0);
         t.lastKey = std::move(key);
         t.lastSig = version;
         t.lastSettled = settled;
@@ -4073,7 +6252,8 @@ float4 PS(VSOut i) : SV_Target
             D3D11_BUFFER_DESC id{ capacity * static_cast<UINT>(sizeof(InstanceData)), D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
             r.instanceCapacity = SUCCEEDED(device->CreateBuffer(&id, nullptr, &r.instanceVb)) ? capacity : 0;
         }
-        bool instancesUp = false;
+        bool          instancesUp = false;
+        std::uint64_t landKey = 0;  // which cells' own land is in
         if (!drawn.empty() && r.instanceVb) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             if (SUCCEEDED(context->Map(r.instanceVb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -4084,6 +6264,8 @@ float4 PS(VSOut i) : SV_Target
         }
 
         Constants c{};
+        std::copy(std::begin(a_view.sunDir), std::end(a_view.sunDir), c.sunDir);
+        c.sunDir[3] = a_view.sun ? a_view.night : -1.0f;
         std::memcpy(c.row, a_view.rows, sizeof(c.row));
         c.player[0] = a_view.player.x;
         c.player[1] = a_view.player.y;
@@ -4104,6 +6286,7 @@ float4 PS(VSOut i) : SV_Target
         std::memcpy(c.roadLook, a_view.roads, sizeof(c.roadLook));
         std::memcpy(c.water, a_view.water, sizeof(c.water));
         std::memcpy(c.under, a_view.under, sizeof(c.under));
+        std::memcpy(c.leaves, a_view.leaves, sizeof(c.leaves));
         if (fogOn) {
             std::memcpy(c.fog, a_view.fog, sizeof(c.fog));
             c.fogMap[0] = static_cast<float>(r.fogWindow.ox) * r.fogWindow.unit;
@@ -4119,9 +6302,31 @@ float4 PS(VSOut i) : SV_Target
             c.landOrigin[0] = static_cast<float>(ox);
             c.landOrigin[1] = static_cast<float>(oy);
             std::uint8_t mask[32 * 32]{};
+            std::uint8_t wet[32 * 32]{};  // the cells whose own water is in
             std::uint8_t own[32 * 32]{};  // the cells whose own landscape is in
-            for (const auto& in : instances) {
-                if (!in.model || in.model->kind != kLand || in.owner == kLodLand || in.space != a_view.space || in.shownAt <= 0.0f || now - in.shownAt < fadeTime) {
+            for (std::uint32_t slot = 1; slot < balls.size(); ++slot) {
+                const auto& ball = balls[slot];
+                if (ball.r < 0.0f || (ball.kind != kLand && ball.kind != kWater) || ball.distant || ball.space != a_view.space) {
+                    continue;
+                }
+                const auto& in = instances[slot];
+                if (in.owner == kOwnWater && in.model && in.space == a_view.space && in.model->state == kReady && in.shownAt > 0.0f && now - in.shownAt >= fadeTime) {
+                    // a plane covers the cells whose middle lies in it (its bound is a sphere round a square; a pond or
+                    // a trough covers none)
+                    const float half = (in.box[3] - in.box[0]) * 0.5f * 0.7071f;
+                    if (half >= kCellSize * 0.45f) {
+                        const float mx = (in.box[0] + in.box[3]) * 0.5f, my = (in.box[1] + in.box[4]) * 0.5f;
+                        const auto  first = [&](float a_mid, int a_from) { return std::max(static_cast<int>(std::ceil((a_mid - half) / kCellSize - 0.5f)) - a_from, 0); };
+                        const auto  past = [&](float a_mid, int a_from) { return std::min(static_cast<int>(std::floor((a_mid + half) / kCellSize - 0.5f)) - a_from, 31); };
+                        for (int y = first(my, oy); y <= past(my, oy); ++y) {
+                            for (int x = first(mx, ox); x <= past(mx, ox); ++x) {
+                                wet[y * 32 + x] = 2;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (!in.model || in.model->state != kReady || in.model->kind != kLand || in.owner == kLodLand || in.space != a_view.space || in.shownAt <= 0.0f || now - in.shownAt < fadeTime) {
                     continue;
                 }
                 const int cx = static_cast<int>(std::floor((in.box[0] + in.box[3]) * 0.5f / kCellSize)) - ox;
@@ -4142,12 +6347,52 @@ float4 PS(VSOut i) : SV_Target
                             all = nx >= 0 && nx < 32 && ny >= 0 && ny < 32 && own[ny * 32 + nx] != 0;
                         }
                     }
-                    mask[y * 32 + x] = all ? 255 : 0;
+                    mask[y * 32 + x] = static_cast<std::uint8_t>((all ? 1 : 0) | wet[y * 32 + x] | (own[y * 32 + x] ? 4 : 0));
                 }
             }
             if (r.landTex) {
                 context->UpdateSubresource(r.landTex, 0, nullptr, mask, 32, 0);
             }
+            cellMask.x = ox;
+            cellMask.y = oy;
+            std::copy(std::begin(mask), std::end(mask), cellMask.at.begin());
+            landKey = 14695981039346656037ull;
+            for (int y = 0; y < 32; ++y) {
+                for (int x = 0; x < 32; ++x) {
+                    if (mask[y * 32 + x] & 5) {
+                        landKey = (landKey ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>((x + ox) * 65536 + y + oy)) * 8 + (mask[y * 32 + x] & 5))) * 1099511628211ull;
+                    }
+                }
+            }
+        }
+        // the sun's map for this picture: drawn again once the view leaves it, and - a few times a second at most - when what
+        // stands there changes
+        auto& sun = r.suns[std::clamp(a_view.slot, 0, 1)];
+        bool  drawSun = false;
+        if (a_view.sun && a_view.lines[3] > 0.0f && a_view.shade[3] < 0.5f && instancesUp && r.vsSun && r.sunRaster && r.sunCmp && EnsureSun(device, sun, a_view.slot == 1 ? 4096u : 2048u)) {
+            std::uint64_t sunKey = landKey;
+            for (const std::uint64_t part : { version, (a_view.trees ? 1ull : 0ull) | (a_view.farTrees ? 2ull : 0ull) | (a_view.plants ? 4ull : 0ull) | (a_view.distant ? 8ull : 0ull),
+                     a_view.cut < 1.0e6f ? static_cast<std::uint64_t>(static_cast<std::int64_t>(std::floor((a_view.player.z + a_view.cut) / 32.0f))) : 0ull }) {
+                sunKey = (sunKey ^ part) * 1099511628211ull;
+            }
+            HoldHeights(sun, a_view.space, low, high);
+            const bool moved = AimSun(a_view, sun, low, high);
+            const bool changed = !sun.drawn || sun.key != sunKey || !sun.whole;
+            drawSun = moved || !sun.drawn || (changed && now - sun.at > 0.25f);
+            if (drawSun) {
+                sun.key = sunKey;
+                sun.at = now;
+                sun.drawn = true;
+            } else if (changed) {
+                t.lastSettled = false;  // soon: the picture drawn again with it
+            }
+            std::memcpy(c.sunX, sun.x, sizeof(c.sunX));
+            std::memcpy(c.sunY, sun.y, sizeof(c.sunY));
+            std::memcpy(c.sunZ, sun.z, sizeof(c.sunZ));
+            c.sunLook[0] = a_view.lines[3];
+            c.sunLook[1] = 2.0f * sun.half / static_cast<float>(sun.size);
+            c.sunLook[2] = 1.0f / static_cast<float>(sun.size);
+            c.sunLook[3] = a_view.smooth ? 1.0f : 0.0f;
         }
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(context->Map(r.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -4164,6 +6409,17 @@ float4 PS(VSOut i) : SV_Target
         context->PSSetConstantBuffers(0, 1, &r.cb);
         constexpr UINT kStride = sizeof(float) * 3, kOffset = 0;
 
+        if (Settings::Map().debugLog) {
+            gpuTimer.Begin(device, context, a_view.slot == 1);
+        }
+        if (drawSun) {
+            DrawSun(device, context, a_view, sun);
+            if (!sun.whole) {
+                t.lastSettled = false;
+            }
+            context->RSSetViewports(1, &viewport);
+            context->RSSetState(r.raster);
+        }
         // first the roads into the road mask (a pixel: covered, the road's height - the upper of two), exact at any zoom
         const float none[4]{ 0.0f, -1.0e6f, 0.0f, 0.0f };
         context->ClearRenderTargetView(t.roadMaskRtv, none);
@@ -4189,29 +6445,69 @@ float4 PS(VSOut i) : SV_Target
         context->PSSetConstantBuffers(1, 1, &r.kindCb);
         ID3D11ShaderResourceView* const resources[3]{ t.roadMaskSrv, r.fogSrv, r.landSrv };
         context->PSSetShaderResources(0, 3, resources);
+        if (c.sunLook[0] > 0.0f) {
+            context->PSSetShaderResources(5, 1, &sun.srv);
+            context->PSSetSamplers(0, 1, &r.sunCmp);
+        }
         std::size_t drawnTriangles = 0, drawCalls = 0;
         if (instancesUp) {
             constexpr UINT kInstanceStride = sizeof(InstanceData);
             context->IASetVertexBuffers(1, 1, &r.instanceVb, &kInstanceStride, &kOffset);
             // objects first, then the landscape, then water (land above the water level hides it: the shore draws
             // itself); each with its own look (b1 says which)
-            for (int k = 0; k < kKinds; ++k) {
-                if (batches[k].empty()) {
+            for (const int k : { kObjects, kLand, kTrees, kPlants, kGrass, kWater }) {
+                if (std::ranges::all_of(batches[k], [](const auto& a_page) { return a_page.empty(); })) {
                     continue;
                 }
+                context->OMSetDepthStencilState(r.depthState, k == kObjects || k == kTrees || k == kPlants ? 1u : 0u);
                 const float              kindValue[4]{ static_cast<float>(k), 0.0f, 0.0f, 0.0f };
                 D3D11_MAPPED_SUBRESOURCE kindMap{};
                 if (SUCCEEDED(context->Map(r.kindCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &kindMap))) {
                     std::memcpy(kindMap.pData, kindValue, sizeof(kindValue));
                     context->Unmap(r.kindCb, 0);
                 }
-                for (const auto& b : batches[k]) {
-                    context->IASetVertexBuffers(0, 1, &b.model->vb, &kStride, &kOffset);
-                    context->IASetIndexBuffer(b.model->ib, DXGI_FORMAT_R32_UINT, 0);
-                    context->DrawIndexedInstanced(static_cast<UINT>(b.model->triangles * 3), b.count, 0, 0, b.start);
-                    drawnTriangles += b.model->triangles * b.count;
-                    ++drawCalls;
+                for (std::size_t p = 0; p < batches[k].size(); ++p) {
+                    if (batches[k][p].empty()) {
+                        continue;
+                    }
+                    const auto& page = arena.Pages()[p];
+                    context->IASetVertexBuffers(0, 1, &page.vb, &kStride, &kOffset);
+                    context->IASetIndexBuffer(page.ib, DXGI_FORMAT_R32_UINT, 0);
+                    for (const auto& b : batches[k][p]) {
+                        const auto& up = b.model->up;
+                        if (!b.model->ranges.empty()) {
+                            EachRange(*b.model, [&](UINT a_first, UINT a_count) {
+                                context->DrawIndexedInstanced(a_count, b.count, up.index + a_first, static_cast<INT>(up.vertex), b.start);
+                                drawnTriangles += static_cast<std::size_t>(a_count) / 3 * b.count;
+                                ++drawCalls;
+                            });
+                            continue;
+                        }
+                        const UINT  split = k == kGrass ? b.model->split : 0u;
+                        const UINT  indices = k != kGrass ? up.indices : nearGrass ? split : up.indices - split;
+                        context->DrawIndexedInstanced(indices, b.count, up.index + (nearGrass ? 0u : split), static_cast<INT>(up.vertex), b.start);
+                        drawnTriangles += static_cast<std::size_t>(indices) / 3 * b.count;
+                        ++drawCalls;
+                    }
                 }
+            }
+        }
+        // corners and edges, on what stands on the map
+        if (ShadeConstants sc{}; a_view.lines[3] > 0.0f && a_view.shade[3] < 0.5f && instancesUp && r.psShade[r.samples > 1 ? 1 : 0] && r.shadeCb && r.shadeBlend && r.shadeDepth && t.depthSrv && t.dsvRead && ShadeOf(a_view, sc)) {
+            D3D11_MAPPED_SUBRESOURCE shadeMap{};
+            if (SUCCEEDED(context->Map(r.shadeCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &shadeMap))) {
+                std::memcpy(shadeMap.pData, &sc, sizeof(sc));
+                context->Unmap(r.shadeCb, 0);
+                context->OMSetRenderTargets(1, &t.rtv, t.dsvRead);
+                context->OMSetBlendState(r.shadeBlend, nullptr, 0xFFFFFFFF);
+                context->OMSetDepthStencilState(r.shadeDepth, 1);
+                context->IASetInputLayout(nullptr);
+                context->VSSetShader(r.vsFog, nullptr, 0);
+                context->PSSetShader(r.psShade[r.samples > 1 ? 1 : 0], nullptr, 0);
+                context->PSSetConstantBuffers(2, 1, &r.shadeCb);
+                context->PSSetShaderResources(r.samples > 1 ? 3 : 4, 1, &t.depthSrv);
+                context->Draw(3, 0);
+                ++drawCalls;
             }
         }
         // the fog over the empty background (what was drawn was fogged as it was)
@@ -4231,24 +6527,25 @@ float4 PS(VSOut i) : SV_Target
         } else {
             context->CopyResource(t.resolved, t.color);
         }
+        gpuTimer.End(context);
         if (Settings::Map().debugLog) {
             PictureProbe(device, context, t, std::clamp(a_view.slot, 0, 1));
         }
         backup.Restore(context);
         t.drawn = true;
+        t.lastView = a_view;
         const auto us = static_cast<std::int64_t>(MsSince(renderStart) * 1000.0);
         ++perf.renders;
         ++perf.redraws;
         perf.renderUs += us;
         ++live.redraws;
         live.renderUs += us;
-        for (auto most = live.renderMaxUs.load(); us > most && !live.renderMaxUs.compare_exchange_weak(most, us);) {
-        }
+        Raise(live.renderMaxUs, us);
         live.drawnInstances = drawn.size();
         live.drawnTriangles = drawnTriangles;
         live.drawCalls = drawCalls;
-        for (auto most = perf.renderMaxUs.load(); us > most && !perf.renderMaxUs.compare_exchange_weak(most, us);) {
-        }
+        perf.drawCalls = drawCalls;
+        Raise(perf.renderMaxUs, us);
         return t.srv;
     }
 }

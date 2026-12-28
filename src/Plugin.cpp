@@ -1,9 +1,11 @@
+#include "Categories.h"
 #include "Fog.h"
 #include "Icons.h"
 #include "MapMesh.h"
 #include "Menu.h"
 #include "Overlay.h"
 #include "MiniMap.h"
+#include "Pathing.h"
 #include "Settings.h"
 
 namespace
@@ -28,6 +30,7 @@ namespace
     {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
             MapMesh::Prepare();
+            Pathing::Start();
             Overlay::Prepare();
             Menu::Register();
             MiniMap::Register();
@@ -44,6 +47,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     SKSE::Init(a_skse);
     SetupLog();
     Fog::Register();
+    Categories::Load();
     Settings::Load();
     Icons::UseStyle(Settings::Map().look.iconStyle);
     MiniMap::Install();

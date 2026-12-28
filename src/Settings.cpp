@@ -1,5 +1,6 @@
 #include "Settings.h"
 
+#include "Categories.h"
 #include "Icons.h"
 #include "Lang.h"
 
@@ -10,7 +11,8 @@ namespace Settings
     namespace
     {
         MapSettings map;
-        static_assert(std::tuple_size_v<decltype(MapSettings::show)> == Icons::kCount);
+        static_assert(std::tuple_size_v<decltype(MapSettings::show)> == Icons::kMost);
+        static_assert(static_cast<int>(Icons::Kind::kTrap) == 34 && static_cast<int>(Icons::Kind::kPuzzle) == 35);  // off by default (Settings.h)
 
         // warnings only, or (the detailed log on) everything, written out every few seconds
         void ApplyLog()
@@ -202,6 +204,7 @@ namespace Settings
             a_f("Map", "Compass", m.compass);
             a_f("Map", "CompassSize", m.compassSize, 0.5f, 2.5f);
             a_f("Map", "LegendOpen", m.legendOpen);
+            a_f("Map", "LegendGroup", m.legendGroup, -1, static_cast<int>(Icons::kGroups) - 1);
             a_f("Map", "DynamicZoom", m.dynamicZoom);
             a_f("Map", "DynamicZoomStrength", m.dynamicZoomStrength, 0.25f, 2.0f);
             a_f("Map", "DetectOnly", m.detectOnly, 0, 2);
@@ -212,6 +215,7 @@ namespace Settings
             a_f("Map", "PointerCamera", m.pointerCamera);
             a_f("Map", "ZoneName", m.zoneName);
             a_f("Map", "ShowCleared", m.showCleared);
+            a_f("Map", "HideInCombat", m.hideInCombat);
             a_f("Map", "ZoneAbove", m.zoneAbove);
             a_f("Map", "ZoneSize", m.zoneSize, 10.0f, 48.0f);
             a_f("Map", "ZoneR", m.zoneColor[0], 0.0f, 1.0f);
@@ -226,10 +230,12 @@ namespace Settings
             a_f("Map", "IconRange", m.iconRange, 0.0f, 20000.0f);
             a_f("Map", "LootHeight", m.lootHeight, 0.0f, 2000.0f);
             a_f("Map", "MinimapOpacity", m.minimapOpacity, 0.1f, 1.0f);
+            a_f("Map", "Backdrop", m.backdrop, 0.0f, 1.0f);
             a_f("Map", "HideEmpty", m.hideEmpty);
             a_f("Map", "HideSearched", m.hideSearched);
+            a_f("Map", "TakenIsSearched", m.takenIsSearched);
             a_f("Map", "GroupIcons", m.groupIcons);
-            for (std::size_t i = 0; i < m.show.size(); ++i) {
+            for (std::size_t i = 0; i < Icons::kCount + Categories::Count(); ++i) {
                 const std::string key = std::string("Show_") + Icons::File(static_cast<Icons::Kind>(i));
                 a_f("Icons", key.c_str(), m.show[i]);
             }
@@ -254,9 +260,35 @@ namespace Settings
             a_f("Map", "RotateInvertX", m.rotateInvertX);
             a_f("Map", "RotateInvertY", m.rotateInvertY);
             a_f("Map", "RotateSpeed", m.rotateSpeed, 0.2f, 3.0f);
+            a_f("Map", "RememberView", m.rememberView);
+            a_f("Map", "LocalRange", m.localRange, 0.0f, 20000.0f);
+            a_f("Map", "LocalRangeInside", m.localRangeInside, 0.0f, 20000.0f);
+            a_f("Map", "LocalYaw", m.localYaw, -3.2f, 3.2f);
+            a_f("Map", "LocalTilt", m.localTilt, 0.0f, 3.2f);
+            a_f("Map", "MarkKey", m.markKey);
+            a_f("Map", "MarkMod", m.markMod);
+            a_f("Map", "MarkKeyPad", m.markKeyPad);
+            a_f("Map", "MarkModPad", m.markModPad);
+            a_f("Map", "FavMode", m.favMode, 0, 2);
+            a_f("Map", "FavNature", m.favNature);
+            a_f("Map", "FavItems", m.favItems);
+            a_f("Map", "Favourites", m.favourites);
+            a_f("Map", "FavKey", m.favKey);
+            a_f("Map", "FavMod", m.favMod);
+            a_f("Map", "FavKeyPad", m.favKeyPad);
+            a_f("Map", "FavModPad", m.favModPad);
+            a_f("Map", "Teleport", m.teleport);
+            a_f("Map", "TeleKey", m.teleKey);
+            a_f("Map", "TeleMod", m.teleMod);
+            a_f("Map", "TeleKeyPad", m.teleKeyPad);
+            a_f("Map", "TeleModPad", m.teleModPad);
+            a_f("Map", "Trail", m.trail);
+            a_f("Map", "TrailLength", m.trailLength, 2000.0f, 150000.0f);
             a_f("Map", "NeedItem", m.needItem);
             a_f("Map", "NeedItemID", m.needItemId);
             a_f("Map", "NeedMapMod", m.needMapMod);
+            a_f("Map", "NeedPerk", m.needPerk);
+            a_f("Map", "NeedPerkID", m.needPerkId);
             a_f("Map", "ZoomInKey", m.zoomInKey);
             a_f("Map", "ZoomInMod", m.zoomInMod);
             a_f("Map", "ZoomInKeyPad", m.zoomInKeyPad);
@@ -282,9 +314,7 @@ namespace Settings
             a_f("MapLook", "Contours", l.contours);
             a_f("MapLook", "ContourStep", l.contourStep, 8.0f, 1024.0f);
             a_f("MapLook", "LineStrength", l.lineStrength, 0.0f, 4.0f);
-            a_f("MapLook", "GroundBrightness", l.groundBrightness, 0.0f, 4.0f);
             a_f("MapLook", "GroundOpacity", l.groundOpacity, 0.0f, 1.0f);
-            a_f("MapLook", "GeometryBrightness", l.geometryBrightness, 0.0f, 4.0f);
             a_f("MapLook", "GeometryOpacity", l.geometryOpacity, 0.0f, 1.0f);
             a_f("MapLook", "DepthShade", l.depthShade, 0.0f, 1.0f);
             a_f("MapLook", "FadeTime", l.fadeTime, 0.0f, 5.0f);
@@ -293,29 +323,40 @@ namespace Settings
             a_f("MapLook", "Water", l.water);
             a_f("MapLook", "SeeUnderwater", l.seeUnderwater);
             a_f("MapLook", "DistantLand", l.distant);
-            a_f("MapLook", "Style", l.style, 0, 1);
+            a_f("MapLook", "HighQuality", l.highQuality);
+            a_f("MapLook", "LiveShadows", l.liveSun);
+            a_f("MapLook", "Shadows", l.shadows, 0.0f, 1.5f);
+            a_f("MapLook", "Smooth", l.smooth);
+            a_f("MapLook", "Materials", l.materials);
+            a_f("MapLook", "Trees", l.trees);
+            a_f("MapLook", "DistantTrees", l.farTrees);
+            a_f("MapLook", "Plants", l.plants);
+            a_f("MapLook", "Grass", l.grass);
+            a_f("MapLook", "LeafOpacity", l.leafOpacity, 0.0f, 1.0f);
             a_f("MapLook", "IconStyle", l.iconStyle);
             a_f("MapLook", "FrameStyle", l.frameStyle);
             a_f("MapLook", "FrameOpacity", l.frameOpacity, 0.0f, 1.0f);
             a_f("MapLook", "IconOpacity", l.iconOpacity, 0.05f, 1.0f);
             a_f("MapLook", "BeamWidth", l.beamWidth, 0.5f, 3.0f);
             a_f("MapLook", "BeamOpacity", l.beamOpacity, 0.0f, 1.0f);
-            a_f("MapLook", "BeamLights", l.beamLights);
             a_f("MapLook", "BeamColours", l.beamColours);
             a_f("MapLook", "FogOpacity", l.fogOpacity, 0.1f, 1.0f);
             a_f("MapLook", "FogFade", l.fogFade, 0.0f, 3.0f);
             a_f("MapLook", "FogNoise", l.fogNoise, 0.0f, 2.0f);
+            a_f("MapLook", "LegendOpacity", l.legendOpacity, 0.0f, 1.0f);
             static const std::string channels[] = { "R", "G", "B" };
             for (int i = 0; i < 3; ++i) {
                 const auto& c = channels[i];
-                a_f("MapLook", ("Ground" + c).c_str(), l.groundColor[i], 0.0f, 1.0f);
-                a_f("MapLook", ("Geometry" + c).c_str(), l.geometryColor[i], 0.0f, 1.0f);
-                a_f("MapLook", ("Road" + c).c_str(), l.roadColor[i], 0.0f, 1.0f);
-                a_f("MapLook", ("Water" + c).c_str(), l.waterColor[i], 0.0f, 1.0f);
                 a_f("MapLook", ("Frame" + c).c_str(), l.frameColor[i], 0.0f, 1.0f);
                 a_f("MapLook", ("Beam" + c).c_str(), l.beamColor[i], 0.0f, 1.0f);
                 a_f("MapLook", ("Destination" + c).c_str(), l.destinationColor[i], 0.0f, 1.0f);
                 a_f("MapLook", ("Fog" + c).c_str(), l.fogColor[i], 0.0f, 1.0f);
+                a_f("MapLook", ("Trail" + c).c_str(), l.trailColor[i], 0.0f, 1.0f);
+                a_f("MapLook", ("Fav" + c).c_str(), l.favColor[i], 0.0f, 1.0f);
+                a_f("MapLook", ("Legend" + c).c_str(), l.legendColor[i], 0.0f, 1.0f);
+                a_f("MapLook", ("LegendButton" + c).c_str(), l.legendButton[i], 0.0f, 1.0f);
+                a_f("MapLook", ("LegendText" + c).c_str(), l.legendText[i], 0.0f, 1.0f);
+                a_f("MapLook", ("LegendSwitch" + c).c_str(), l.legendSwitch[i], 0.0f, 1.0f);
             }
         }
     }
@@ -327,6 +368,9 @@ namespace Settings
 
     void Load()
     {
+        for (std::size_t i = 0; i < Categories::Count(); ++i) {  // the player's own as their files say
+            map.show[Icons::kCount + i] = Categories::Shown(i);
+        }
         Each(Reader{ true }, map);
         // an ini from before the gamepad had binds of its own: the defaults where it has none (once - unbound later
         // stays unbound)
@@ -384,45 +428,20 @@ namespace Settings
         MapSettings Defaults()
         {
             MapSettings d;
+            for (std::size_t i = 0; i < Categories::Count(); ++i) {  // the player's own as their files say
+                d.show[Icons::kCount + i] = Categories::Shown(i);
+            }
             Each(Reader{ false }, d);
             return d;
         }
     }
 
-    namespace
+    void Reset(const std::function<void(MapSettings&, const MapSettings&)>& a_copy)
     {
-        // the look page's settings kept outside MapSettings::Look (the minimap's shape, size, place, the icons' size)
-        void CopyLookPage(MapSettings& a_to, const MapSettings& a_from)
-        {
-            a_to.look = a_from.look;
-            a_to.minimapRound = a_from.minimapRound;
-            a_to.minimapCorner = a_from.minimapCorner;
-            a_to.minimapFrame = a_from.minimapFrame;
-            a_to.minimapSize = a_from.minimapSize;
-            a_to.minimapTilt = a_from.minimapTilt;
-            a_to.minimapOpacity = a_from.minimapOpacity;
-            a_to.compass = a_from.compass;
-            a_to.compassSize = a_from.compassSize;
-            a_to.pointerCamera = a_from.pointerCamera;
-            a_to.zoneName = a_from.zoneName;
-            a_to.zoneAbove = a_from.zoneAbove;
-            a_to.zoneSize = a_from.zoneSize;
-            std::copy(std::begin(a_from.zoneColor), std::end(a_from.zoneColor), a_to.zoneColor);
-            a_to.showCleared = a_from.showCleared;
-            a_to.anchor = a_from.anchor;
-            a_to.offsetX = a_from.offsetX;
-            a_to.offsetY = a_from.offsetY;
-            a_to.iconSize = a_from.iconSize;
-        }
-    }
-
-    void ResetMap()
-    {
-        auto       d = Defaults();
-        CopyLookPage(d, map);
+        const auto d = Defaults();
         {
             std::scoped_lock text(textLock);
-            map = d;
+            a_copy(map, d);
         }
         Save();
     }
@@ -442,13 +461,32 @@ namespace Settings
         Save();
     }
 
-    void ResetLook()
+    std::string NeedPerkId()
     {
-        // all of the page, its styles too (as the Default preset has it)
-        const auto d = Defaults();
+        std::scoped_lock guard(textLock);
+        return map.needPerkId;
+    }
+
+    void SetNeedPerkId(std::string a_id)
+    {
         {
-            std::scoped_lock text(textLock);
-            CopyLookPage(map, d);
+            std::scoped_lock guard(textLock);
+            map.needPerkId = std::move(a_id);
+        }
+        Save();
+    }
+
+    std::string Favourites()
+    {
+        std::scoped_lock guard(textLock);
+        return map.favourites;
+    }
+
+    void SetFavourites(std::string a_ids)
+    {
+        {
+            std::scoped_lock guard(textLock);
+            map.favourites = std::move(a_ids);
         }
         Save();
     }
@@ -483,7 +521,7 @@ namespace Settings
         bool Personal(std::string_view a_key)
         {
             const auto key = Lower(a_key);
-            return key == "language" || key == "visible" || key == "legendopen" || key == "debuglog" || key == "debugcolours" || key == "padbinds" || key == "padbinds2" || key == "needitem" || key == "needitemid" || key == "needmapmod" || key.ends_with("key") ||
+            return key == "language" || key == "visible" || key == "legendopen" || key == "debuglog" || key == "debugcolours" || key == "padbinds" || key == "padbinds2" || key == "needitem" || key == "needitemid" || key == "needmapmod" || key == "favourites" || key == "needperk" || key == "needperkid" || key == "localrange" || key == "localrangeinside" || key == "localyaw" || key == "localtilt" || key.ends_with("key") ||
                    key.ends_with("mod") || key.ends_with("keypad") || key.ends_with("modpad");
         }
 
@@ -576,6 +614,10 @@ namespace Settings
             keep.files.push_back(std::move(mine));
             Each(keep, next);
             next.needItemId = current.needItemId;
+            next.needPerkId = current.needPerkId;
+            next.favourites = current.favourites;
+            next.padBinds = current.padBinds;  // given once: not again over what was unbound since
+            next.padBinds2 = current.padBinds2;
         }
         if (!IsDefaultPreset(a_name)) {  // the Default one: the defaults alone
             Reader preset;

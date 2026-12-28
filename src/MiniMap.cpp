@@ -1,37 +1,41 @@
+#include "SunGlide.h"
 #include "MiniMap.h"
 
+#include "Categories.h"
+#include "Favourites.h"
 #include "Fog.h"
+#include "Fonts.h"
+#include "Forms.h"
 #include "Icons.h"
+#include "Kinds.h"
 #include "Lang.h"
+#include "Lotd.h"
 #include "MapMesh.h"
 #include "Overlay.h"
+#include "QuestText.h"
 #include "Pathing.h"
 #include "Settings.h"
+#include "Trail.h"
 
-// third-party header: deprecated <codecvt>, mixed enums and so on - not our warnings
-#define _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
-#pragma warning(push, 0)
-#include <SKSEMenuFramework.h>
-#pragma warning(pop)
-#undef PlaySound  // Windows' macro, not RE::PlaySound
-
-namespace ImGui = ImGuiMCP;
+#undef PlaySound  // Windows' macros, not RE::PlaySound
+#undef GetObject
 
 namespace MiniMap
 {
     namespace
     {
         float                   markerRange = 0.0f;       // main thread: markers are gathered as far as the map shows
+        constexpr double        kScanMs = 0.15;           // of a frame, looking for them
         constexpr float         kStaticEvery = 0.25f;     // seconds: doors, containers, items, bodies, plants, quests
         constexpr float         kDeg = 0.01745329252f;
         constexpr float         kLocalReach = 10240.0f;   // the local map: as far as the game keeps cells loaded around
 
-        constexpr ImGui::ImU32 Rgb(int r, int g, int b, int a = 255)
+        constexpr Canvas::Color Rgb(int r, int g, int b, int a = 255)
         {
-            return (static_cast<ImGui::ImU32>(a) << 24) | (static_cast<ImGui::ImU32>(b) << 16) | (static_cast<ImGui::ImU32>(g) << 8) | static_cast<ImGui::ImU32>(r);
+            return (static_cast<Canvas::Color>(a) << 24) | (static_cast<Canvas::Color>(b) << 16) | (static_cast<Canvas::Color>(g) << 8) | static_cast<Canvas::Color>(r);
         }
 
-        // backbuffer size in pixels, known after the first HUD frame
+        // the screen the menus are drawn to, in pixels
         std::atomic<float> screenW = 0.0f;
         std::atomic<float> screenH = 0.0f;
 
@@ -56,6 +60,12 @@ namespace MiniMap
         std::atomic<int>        padNav = 0;
         int                     legendPick = 1, legendCol = 0;
         float                   padPointX = -1.0f, padPointY = -1.0f;  // the picked one's middle on the screen (lit as under a cursor)
+        // ...or a ring flown over the map with the left stick, as a cursor (the d-pad's left: on to it, right: back to the legend)
+        bool                    padRing = false;
+        float                   ringX = -1.0f, ringY = -1.0f;          // its middle on the screen (-1: not flown yet, it starts in the middle)
+        float                   ringOn = 0.0f;                         // 0..1: how far it has gone over to its look over an icon
+        bool                    ringOnIcon = false;                    // it has an icon under it: slower, so it does not slip off
+        constexpr float         kRingRadius = 17.0f;                   // at 1080 lines
         bool                    cursorHidden = false;                  // the game's cursor hidden by us (the gamepad in use)
         float saveIn = -1.0f;    // seconds until a zoomed minimap range is written to the ini
         std::atomic<std::uint32_t*> captureMod = nullptr;  // the bind being set: where the key held with it goes
@@ -73,6 +83,14 @@ namespace MiniMap
             }
             const auto& stack = controls->GetRuntimeData().contextPriorityStack;
             return !stack.empty() && stack.back() == RE::UserEvents::INPUT_CONTEXT_ID::kGameplay;
+        }
+
+        // letters being typed: the console over a menu, a search box (SkyUI's)
+        bool Typing()
+        {
+            const auto ui = RE::UI::GetSingleton();
+            const auto controls = RE::ControlMap::GetSingleton();
+            return (ui && ui->IsMenuOpen(RE::Console::MENU_NAME)) || (controls && controls->GetRuntimeData().textEntryCount > 0);
         }
 
         // a menu over the HUD: any open one that is not a part of it. Not just "the game paused": SkyrimSouls RE (and the
@@ -236,9 +254,11 @@ namespace MiniMap
             Kind         kind;
             RE::FormID   id = 0;
             float        alpha = 1.0f;  // fading in when it turns up, out when it is gone
+            RE::FormID   what = 0;      // the thing it is or gives, as the favourites know it (0: nothing to pick)
         };
         std::vector<Marker> statics;  // doors, containers, items, bodies, plants: gathered a few times a second
         float               sinceStatics = kStaticEvery;
+        float               sinceQuests = kStaticEvery;
 
         // the fade, per marker and kind (a resident turned enemy: one icon fades out, the other in). The alpha
         // walks towards 1 while the thing is there and towards 0 once it is gone, never jumps (main thread)
@@ -270,7 +290,7 @@ namespace MiniMap
             if (added) {
                 static constexpr std::string_view kWords[] = { "plate", "bowl", "spoon", "fork", "ladle", "jug", "pitcher", "goblet", "tankard",
                     "mug", "cup", "kettle", "bucket", "broom", "basket", "pot0", "ironpot", "claypot", "pan0", "fryingpan", "candlestick",
-                    "inkwell", "quill", "dish", "platter" };
+                    "inkwell", "quill", "dish", "platter", "shovel" };
                 std::string path = misc->GetModel() ? misc->GetModel() : "";
                 std::ranges::transform(path, path.begin(), [](unsigned char a_c) { return static_cast<char>(std::tolower(a_c)); });
                 const auto file = path.substr(path.find_last_of("\\/") + 1);  // the file's own name (folders say little)
@@ -295,27 +315,147 @@ namespace MiniMap
             return it->second;
         }
 
-        std::optional<Kind> ItemKind(RE::TESBoundObject* a_base)
+        // a model's path, lower case
+        std::string ModelOf(RE::TESForm* a_form)
         {
+            const auto  model = a_form ? a_form->As<RE::TESModel>() : nullptr;
+            std::string path = model && model->GetModel() ? model->GetModel() : "";
+            std::ranges::transform(path, path.begin(), [](unsigned char a_c) { return static_cast<char>(std::tolower(a_c)); });
+            return path;
+        }
+
+        std::optional<Kind> SortItem(RE::TESBoundObject* a_base)
+        {
+            constexpr RE::FormID kGold = 0xF, kLockpick = 0xA, kDrunk = 0x000B6435;  // Skyrim.esm; the last: the sound of a potion drunk
+            const auto           words = a_base->As<RE::BGSKeywordForm>();
+            const auto           has = [&](std::initializer_list<std::string_view> a_words) {
+                return words && std::ranges::any_of(a_words, [&](std::string_view a_w) { return words->HasKeywordString(a_w); });
+            };
             switch (a_base->GetFormType()) {
             case RE::FormType::AlchemyItem:
-                return static_cast<RE::AlchemyItem*>(a_base)->IsFood() ? Kind::kFood : Kind::kPotion;
+                {
+                    const auto potion = static_cast<RE::AlchemyItem*>(a_base);
+                    const auto sound = potion->data.consumptionSound;
+                    return !potion->IsFood() ? Kind::kPotion : Kinds::Drink(ModelOf(a_base), sound && sound->GetFormID() == kDrunk) ? Kind::kDrink : Kind::kFood;
+                }
             case RE::FormType::Weapon:
-            case RE::FormType::Ammo:
                 return a_base->GetPlayable() ? std::optional{ Kind::kWeapon } : std::nullopt;
+            case RE::FormType::Ammo:
+                return a_base->GetPlayable() ? std::optional{ Kind::kAmmo } : std::nullopt;
             case RE::FormType::Armor:
-                return a_base->GetPlayable() ? std::optional{ Kind::kArmor } : std::nullopt;
+                if (!a_base->GetPlayable()) {
+                    return std::nullopt;
+                }
+                return has({ "ArmorJewelry", "VendorItemJewelry", "ClothingRing", "ClothingNecklace" }) ? Kind::kValuable : Kind::kArmor;
             case RE::FormType::Misc:
-                return Clutter(a_base) ? Kind::kClutter : Kind::kLoot;
+                {
+                    const auto id = a_base->GetFormID();
+                    if (id == kGold) {
+                        return Kind::kValuable;
+                    }
+                    if (id == kLockpick) {
+                        return Kind::kKey;
+                    }
+                    if (ModelOf(a_base).contains("dragonclaw")) {
+                        return Kind::kKey;  // it opens a door of its own
+                    }
+                    if (has({ "VendorItemGem" })) {
+                        return ModelOf(a_base).contains("soulgem") ? Kind::kSoulGem : Kind::kValuable;
+                    }
+                    if (has({ "VendorItemOreIngot", "VendorItemAnimalHide", "VendorItemFireword" })) {
+                        return Kind::kMaterial;
+                    }
+                    if (has({ "VendorItemAnimalPart" })) {
+                        return Kind::kAnimalPart;
+                    }
+                    return Clutter(a_base) ? Kind::kClutter : Kind::kLoot;
+                }
             case RE::FormType::Book:
+                return has({ "VendorItemRecipe" }) || static_cast<RE::TESObjectBOOK*>(a_base)->IsNoteScroll() || Kinds::Note(ModelOf(a_base)) ? Kind::kNote : Kind::kBook;
             case RE::FormType::Scroll:
+                return Kind::kScroll;
             case RE::FormType::SoulGem:
+                return Kind::kSoulGem;
             case RE::FormType::KeyMaster:
+                return Kind::kKey;
             case RE::FormType::Ingredient:
                 return Kind::kLoot;
             default:
                 return std::nullopt;
             }
+        }
+
+        // what one can use where it stands: crafting stations and beds by what the game's furniture is for, levers, traps,
+        // puzzles, shrines, places to gather at
+        std::optional<Kind> SortPlace(RE::TESBoundObject* a_base)
+        {
+            const auto path = ModelOf(a_base);
+            if (a_base->Is(RE::FormType::Door)) {
+                return Kinds::Portal(path) ? std::optional{ Kind::kPortal } : std::nullopt;
+            }
+            if (a_base->Is(RE::FormType::Static, RE::FormType::MovableStatic)) {
+                return Kinds::Table(path) ? std::optional{ Kind::kTable } : std::nullopt;  // plain scenery: nothing else of it is told
+            }
+            const bool named = a_base->GetName() && *a_base->GetName();
+            const auto furniture = a_base->As<RE::TESFurniture>();
+            if (!furniture) {
+                const auto kind = Kinds::Activator(path);
+                return kind && (named || Kinds::Nameless(*kind, path)) ? kind : std::nullopt;
+            }
+            if (!named) {
+                return std::nullopt;
+            }
+            using Bench = RE::TESFurniture::WorkBenchData::BenchType;
+            const auto bench = furniture->workBenchData.benchType.get();
+            bool       lever = false, craft = bench != Bench::kNone && bench != Bench::kCreateObject, chop = false;
+            furniture->ForEachKeyword([&](RE::BGSKeyword* a_word) {
+                const std::string_view id = a_word && a_word->GetFormEditorID() ? a_word->GetFormEditorID() : "";
+                lever = lever || id == "ActivatorLever" || id == "isPullChain";
+                chop = chop || id == "FurnitureWoodChoppingBlock";
+                craft = craft || (bench != Bench::kNone && Kinds::Any(id, { "Crafting", "isGrainMill", "BYOHCarpenterTable", "BYOHBuildingDrafting" }));
+                return RE::BSContainer::ForEachResult::kContinue;
+            });
+            if (lever) {
+                return Kind::kLever;
+            }
+            if (chop) {
+                return Kind::kGather;
+            }
+            if (craft) {
+                return Kind::kCraft;
+            }
+            if (Kinds::Portal(path)) {
+                return Kind::kPortal;
+            }
+            if (furniture->furnFlags.any(RE::TESFurniture::ActiveMarker::kCanSleep) && Kinds::Bed(path)) {
+                return Kind::kBed;
+            }
+            return furniture->furnFlags.any(RE::TESFurniture::ActiveMarker::kCanSit) && Kinds::Seat(path) ? std::optional{ Kind::kSeat } : std::nullopt;
+        }
+
+        // sorted once a base form (main thread); not those made while playing: their ids are used again
+        std::optional<Kind> Sorted(RE::TESBoundObject* a_base, std::unordered_map<RE::FormID, std::optional<Kind>>& a_known, std::optional<Kind> (*a_sort)(RE::TESBoundObject*))
+        {
+            if (a_base->IsDynamicForm()) {
+                return a_sort(a_base);
+            }
+            const auto [it, added] = a_known.try_emplace(a_base->GetFormID());
+            if (added) {
+                it->second = a_sort(a_base);
+            }
+            return it->second;
+        }
+
+        std::optional<Kind> ItemKind(RE::TESBoundObject* a_base)
+        {
+            static std::unordered_map<RE::FormID, std::optional<Kind>> known;
+            return Sorted(a_base, known, SortItem);
+        }
+
+        std::optional<Kind> PlaceKind(RE::TESBoundObject* a_base)
+        {
+            static std::unordered_map<RE::FormID, std::optional<Kind>> known;
+            return Sorted(a_base, known, SortPlace);
         }
 
         // the merchants' chests (hidden under the floor, where a vendor's goods are kept): every faction's vendor
@@ -517,29 +657,12 @@ namespace MiniMap
             }
             // a garden's or a field's crop stays a plant, whatever it gives
             const bool plant = HasWord(model, { "plant", "flora", "crop", "garden", "landscape\\" });
-            switch (produce->GetFormType()) {
-            case RE::FormType::AlchemyItem:
-                if (static_cast<RE::AlchemyItem*>(produce)->IsFood()) {
-                    return plant ? Kind::kFlora : Kind::kFood;
-                }
-                return Kind::kPotion;
-            case RE::FormType::Ingredient:
+            if (produce->Is(RE::FormType::Ingredient)) {
                 return AnimalPart(produce) ? Kind::kAnimalPart : Kind::kFlora;
-            case RE::FormType::Misc:
-                return Clutter(static_cast<RE::TESBoundObject*>(produce)) ? Kind::kClutter : Kind::kLoot;
-            case RE::FormType::Weapon:
-            case RE::FormType::Ammo:
-                return Kind::kWeapon;
-            case RE::FormType::Armor:
-                return Kind::kArmor;
-            case RE::FormType::Book:
-            case RE::FormType::Scroll:
-            case RE::FormType::SoulGem:
-            case RE::FormType::KeyMaster:
-                return Kind::kLoot;
-            default:
-                return Kind::kFlora;
             }
+            const auto item = produce->As<RE::TESBoundObject>();
+            const auto kind = item ? ItemKind(item) : std::nullopt;
+            return !kind || (plant && (*kind == Kind::kFood || *kind == Kind::kDrink)) ? Kind::kFlora : *kind;
         }
 
         // a critter (the game's are activators with a Critter script, spawned near the player): fish in the water, moths,
@@ -573,52 +696,209 @@ namespace MiniMap
             return path.contains("empty") || path.contains("picked") || path.contains("harvested");
         }
 
-        // an ore vein with ore left: an activator running the game's MineOreScript (mods' veins use it too), its
-        // ResourceCountCurrent not down to 0 (-1: never mined)
-        bool OreLeft(RE::TESObjectREFR* a_ref)
+        // how much is left of an ore vein: an activator running the game's MineOreScript (mods' veins use it too), its
+        // ResourceCountCurrent (-1: never mined); none - it is no vein
+        std::optional<int> OreCount(RE::TESObjectREFR* a_ref)
         {
             const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
             const auto policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
             if (!policy) {
-                return false;
+                return std::nullopt;
             }
             const auto handle = policy->GetHandleForObject(RE::TESObjectREFR::FORMTYPE, a_ref);
             if (handle == policy->EmptyHandle()) {
-                return false;
+                return std::nullopt;
             }
             RE::BSTSmartPointer<RE::BSScript::Object> script;
             if (!vm->FindBoundObject(handle, "MineOreScript", script) || !script) {
-                return false;
+                return std::nullopt;
             }
             const auto count = script->GetProperty("ResourceCountCurrent");
-            return !count || !count->IsInt() || count->GetSInt() != 0;
+            return count && count->IsInt() ? count->GetSInt() : -1;
+        }
+
+        bool OreLeft(RE::TESObjectREFR* a_ref) { return OreCount(a_ref).value_or(0) != 0; }
+        bool Mined(RE::TESObjectREFR* a_ref) { return OreCount(a_ref).value_or(-1) == 0; }  // dug out
+
+        // what the favourites know a thing by: what a plant gives (its ingredient lying about is the same one), else itself;
+        // something made while playing: nothing
+        RE::FormID What(RE::TESForm* a_base, RE::TESForm* a_gives = nullptr)
+        {
+            const auto form = a_gives && a_gives->GetName() && *a_gives->GetName() ? a_gives : a_base;
+            return form && !form->IsDynamicForm() ? form->GetFormID() : 0;
+        }
+
+        // ...and an activator's by its script: a vein's ore, what a butterfly leaves. Once found, for every one of its kind
+        RE::FormID WhatOf(RE::TESObjectREFR* a_ref, RE::TESBoundObject* a_base, Kind a_kind)
+        {
+            if (a_kind == Kind::kNirnroot || a_kind == Kind::kCrimson) {
+                return a_kind == Kind::kNirnroot ? 0x00059B86 : 0x000B701A;  // Skyrim.esm's ingredients
+            }
+            static std::unordered_map<RE::FormID, RE::FormID> known;
+            if (const auto it = known.find(a_base->GetFormID()); it != known.end()) {
+                return it->second;
+            }
+            const auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+            const auto policy = vm ? vm->GetObjectHandlePolicy() : nullptr;
+            const auto handle = policy ? policy->GetHandleForObject(RE::TESObjectREFR::FORMTYPE, a_ref) : 0;
+            if (!policy || handle == policy->EmptyHandle()) {
+                return What(a_base);
+            }
+            std::vector<RE::BSTSmartPointer<RE::BSScript::Object>> scripts;
+            {
+                RE::BSSpinLockGuard guard(vm->attachedScriptsLock);
+                if (const auto it = vm->attachedScripts.find(handle); it != vm->attachedScripts.end()) {
+                    for (const auto& script : it->second) {
+                        if (script) {
+                            scripts.emplace_back(script.get());
+                        }
+                    }
+                }
+            }
+            for (const auto& script : scripts) {
+                for (const char* name : { "Ore", "lootable" }) {
+                    const auto value = script->GetProperty(name);
+                    const auto object = value && value->IsObject() ? value->GetObject() : nullptr;
+                    if (!object) {
+                        continue;
+                    }
+                    auto form = RE::TESForm::LookupByID(static_cast<RE::FormID>(object->GetHandle() & 0xFFFFFFFF));
+                    for (int depth = 0; form && depth < 4; ++depth) {  // a list of them: its first
+                        if (const auto list = form->As<RE::BGSListForm>()) {
+                            form = list->forms.empty() ? nullptr : list->forms[0];
+                        } else if (const auto levelled = form->As<RE::TESLevItem>()) {
+                            form = levelled->entries.size() > 0 ? levelled->entries[0].form : nullptr;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (form && form->GetName() && *form->GetName()) {
+                        return known[a_base->GetFormID()] = form->GetFormID();
+                    }
+                }
+            }
+            return What(a_base);
         }
 
         // every kind is gathered (the menu can switch one back on any moment); hidden ones are skipped when drawn
-        void GatherStatics(RE::PlayerCharacter* a_player)
+        // The things with an icon looked for a frame's share at a time (thousands of references: all at once every quarter
+        // second was a spike of a millisecond or two): first the cells in reach told their references', then each looked
+        // at, and the lot taken over at the end. Kept by form id between the frames - what unloads meanwhile is not found
+        struct StaticsScan
         {
-            statics.clear();
-            const auto  tes = RE::TES::GetSingleton();
-            const auto& merchants = MerchantChests();
-            if (!tes) {
-                return;
-            }
+            bool                    active = false;
+            RE::FormID              space = 0;
+            std::vector<RE::FormID> cells, refs;
+            std::size_t             nextCell = 0, nextRef = 0;
+            std::vector<Marker>     found;
             // a body turned to ash (a disintegration perk, an ash spawn): the body gone, its things in the ash pile - the
             // icon on the pile (the game links the two either way round)
             std::unordered_set<RE::FormID> ashen;
             std::vector<Marker>            bodies;  // the whole ones: in once every ash pile is known
             std::vector<Marker>            harvests, items;  // plants and harvest spots, things lying about: in once both are known
             std::vector<RE::FormID>        harvestGives, itemBases;  // per harvest spot what it gives, per item its base
-            const auto                     ashBody = [&](RE::TESObjectREFR* a_body, RE::TESObjectREFR* a_pile) {
-                const auto actor = a_body ? a_body->As<RE::Actor>() : nullptr;
-                if (actor && actor != a_player && actor->IsDead() && a_pile && !a_pile->IsDeleted() && ashen.insert(actor->GetFormID()).second && WorthALook(actor)) {
-                    statics.push_back({ a_pile->GetPosition(), Kind::kBody, actor->GetFormID() });
+
+            static RE::FormID SpaceNow(RE::PlayerCharacter* a_player)
+            {
+                const auto cell = a_player->GetParentCell();
+                const auto world = cell && !cell->IsInteriorCell() ? a_player->GetWorldspace() : nullptr;
+                return world ? world->GetFormID() : cell ? cell->GetFormID() : 0;
+            }
+
+            void Stop()
+            {
+                active = false;
+                cells.clear();
+                refs.clear();
+                found.clear();
+                ashen.clear();
+                bodies.clear();
+                harvests.clear();
+                items.clear();
+                harvestGives.clear();
+                itemBases.clear();
+                nextCell = nextRef = 0;
+            }
+
+            void Start(RE::PlayerCharacter* a_player)
+            {
+                Stop();
+                const auto tes = RE::TES::GetSingleton();
+                if (!tes) {
+                    statics.clear();
+                    return;
                 }
-            };
-            tes->ForEachReferenceInRange(a_player, markerRange, [&](RE::TESObjectREFR* a_ref) {
+                active = true;
+                space = SpaceNow(a_player);
+                const auto pos = a_player->GetPosition();
+                if (tes->interiorCell) {
+                    cells.push_back(tes->interiorCell->GetFormID());
+                } else if (const auto grid = tes->gridCells) {
+                    for (std::uint32_t x = 0; x < grid->length; ++x) {
+                        for (std::uint32_t y = 0; y < grid->length; ++y) {
+                            const auto cell = grid->GetCell(x, y);
+                            const auto at = cell && cell->IsAttached() ? cell->GetCoordinates() : nullptr;
+                            if (at && at->worldX < pos.x + markerRange && at->worldX + 4096.0f > pos.x - markerRange && at->worldY < pos.y + markerRange &&
+                                at->worldY + 4096.0f > pos.y - markerRange) {
+                                cells.push_back(cell->GetFormID());
+                            }
+                        }
+                    }
+                }
+                if (const auto world = tes->GetRuntimeData2().worldSpace) {
+                    if (const auto sky = world->GetSkyCell()) {
+                        cells.push_back(sky->GetFormID());
+                    }
+                }
+            }
+
+            // main thread: on with it for a_ms (< 0: to its end)
+            void Step(RE::PlayerCharacter* a_player, double a_ms)
+            {
+                if (!active) {
+                    return;
+                }
+                if (space != SpaceNow(a_player)) {
+                    Stop();  // another place meanwhile
+                    return;
+                }
+                const auto start = std::chrono::steady_clock::now();
+                const auto over = [&] { return a_ms >= 0.0 && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() >= a_ms; };
+                for (; nextCell < cells.size(); ++nextCell) {
+                    if (over()) {
+                        return;
+                    }
+                    if (const auto cell = RE::TESForm::LookupByID<RE::TESObjectCELL>(cells[nextCell])) {
+                        cell->ForEachReferenceInRange(a_player->GetPosition(), markerRange, [&](RE::TESObjectREFR* a_ref) {
+                            refs.push_back(a_ref->GetFormID());
+                            return RE::BSContainer::ForEachResult::kContinue;
+                        });
+                    }
+                }
+                for (; nextRef < refs.size(); ++nextRef) {
+                    if (nextRef % 8 == 7 && over()) {
+                        ++nextRef;
+                        Look(a_player, RE::TESForm::LookupByID<RE::TESObjectREFR>(refs[nextRef - 1]));
+                        return;
+                    }
+                    Look(a_player, RE::TESForm::LookupByID<RE::TESObjectREFR>(refs[nextRef]));
+                }
+                Finish();
+            }
+
+        private:
+            void Look(RE::PlayerCharacter* a_player, RE::TESObjectREFR* a_ref)
+            {
+                const auto& merchants = MerchantChests();
+                const auto  ashBody = [&](RE::TESObjectREFR* a_body, RE::TESObjectREFR* a_pile) {
+                    const auto actor = a_body ? a_body->As<RE::Actor>() : nullptr;
+                    if (actor && actor != a_player && actor->IsDead() && a_pile && !a_pile->IsDeleted() && ashen.insert(actor->GetFormID()).second && WorthALook(actor)) {
+                        found.push_back({ a_pile->GetPosition(), Kind::kBody, actor->GetFormID() });
+                    }
+                };
                 const auto base = a_ref ? a_ref->GetBaseObject() : nullptr;
                 if (!base || a_ref->IsDeleted()) {
-                    return RE::BSContainer::ForEachResult::kContinue;
+                    return;
                 }
                 if (const auto ash = a_ref->extraList.GetByType<RE::ExtraAshPileRef>()) {
                     const auto other = ash->ashPileRef.get();
@@ -628,79 +908,123 @@ namespace MiniMap
                         ashBody(other.get(), a_ref);
                     }
                     if (a_ref->Is(RE::FormType::ActorCharacter)) {
-                        return RE::BSContainer::ForEachResult::kContinue;
+                        return;
                     }
                 }
                 if (a_ref->IsDisabled()) {
-                    return RE::BSContainer::ForEachResult::kContinue;
+                    return;
                 }
-                if (a_ref->Is(RE::FormType::ActorCharacter)) {
+                const bool person = a_ref->Is(RE::FormType::ActorCharacter);
+                if (!person && Lotd::File() && Lotd::Site(base)) {
+                    if (!Lotd::Exhausted(a_ref)) {
+                        found.push_back({ a_ref->GetPosition(), Kind::kDig, a_ref->GetFormID() });
+                    }
+                    return;
+                }
+                const auto own = person ? std::nullopt : Categories::Of(base);  // one of the player's own categories: over the built-in kind
+                if (person) {
                     // the living are taken every frame (Characters); here the dead
                     const auto actor = a_ref->As<RE::Actor>();
                     if (actor && actor != a_player && actor->IsDead() && actor->Is3DLoaded() && WorthALook(actor)) {
                         bodies.push_back({ a_ref->GetPosition(), Kind::kBody, a_ref->GetFormID() });
                     }
                 } else if (base->Is(RE::FormType::Door)) {
-                    if (a_ref->extraList.HasType<RE::ExtraTeleport>()) {
-                        statics.push_back({ a_ref->GetPosition(), Kind::kDoor, a_ref->GetFormID() });
+                    if (own) {
+                        found.push_back({ a_ref->GetPosition(), *own, a_ref->GetFormID() });
+                    } else if (a_ref->extraList.HasType<RE::ExtraTeleport>()) {
+                        found.push_back({ a_ref->GetPosition(), PlaceKind(base).value_or(Kind::kDoor), a_ref->GetFormID() });
                     }
                 } else if (base->Is(RE::FormType::Container)) {
                     if (merchants.contains(a_ref->GetFormID()) || (Settings::Map().hideEmpty && !HasLoot(a_ref, base)) ||
                         (Settings::Map().hideSearched && Fog::Searched(a_ref->GetFormID()))) {
-                        return RE::BSContainer::ForEachResult::kContinue;
+                        return;
                     }
-                    statics.push_back({ a_ref->GetPosition(), Chest(base) ? Kind::kChest : Kind::kContainer, a_ref->GetFormID() });
+                    found.push_back({ a_ref->GetPosition(), own ? *own : Chest(base) ? Kind::kChest : Kind::kContainer, a_ref->GetFormID() });
                 } else if (base->Is(RE::FormType::Flora) || base->Is(RE::FormType::Tree)) {
                     if (Pickable(a_ref, base)) {
                         const auto produce = Produce(base);
-                        harvests.push_back({ a_ref->GetPosition(), HarvestKind(base), a_ref->GetFormID() });
+                        // of a category of one's own by itself, or by what it gives
+                        const auto gives = own || !produce ? std::nullopt : Categories::Of(produce->As<RE::TESBoundObject>());
+                        harvests.push_back({ a_ref->GetPosition(), own ? *own : gives ? *gives : HarvestKind(base), a_ref->GetFormID() });
+                        harvests.back().what = What(base, produce);
                         harvestGives.push_back(produce ? produce->GetFormID() : 0);
                     }
                 } else if (base->Is(RE::FormType::Activator)) {
                     // a nirnroot: the game's are activators (their script picks them) - until it was picked
                     if (const auto nirnroot = Nirnroot(base); nirnroot && !NirnrootPicked(a_ref, base)) {
-                        statics.push_back({ a_ref->GetPosition(), *nirnroot, a_ref->GetFormID() });
-                        return RE::BSContainer::ForEachResult::kContinue;
+                        found.push_back({ a_ref->GetPosition(), own.value_or(*nirnroot), a_ref->GetFormID() });
+                        found.back().what = WhatOf(a_ref, base, *nirnroot);
+                        return;
                     }
                     if (!a_ref->Is3DLoaded()) {
-                        return RE::BSContainer::ForEachResult::kContinue;
+                        return;
                     }
-                    if (const auto critter = CritterKind(base)) {
-                        statics.push_back({ a_ref->GetPosition(), *critter, a_ref->GetFormID() });
+                    if (own) {
+                        found.push_back({ a_ref->GetPosition(), *own, a_ref->GetFormID() });
+                    } else if (const auto critter = CritterKind(base)) {
+                        found.push_back({ a_ref->GetPosition(), *critter, a_ref->GetFormID() });
+                        found.back().what = WhatOf(a_ref, base, *critter);
+                    } else if (const auto place = PlaceKind(base)) {
+                        // clay and stone are dug as ore is: until none is left
+                        if (*place != Kind::kGather || !base->Is(RE::FormType::Activator) || !Mined(a_ref)) {
+                            found.push_back({ a_ref->GetPosition(), *place, a_ref->GetFormID() });
+                        }
                     } else if (OreLeft(a_ref)) {
-                        statics.push_back({ a_ref->GetPosition(), Kind::kOre, a_ref->GetFormID() });
+                        found.push_back({ a_ref->GetPosition(), Kind::kOre, a_ref->GetFormID() });
+                        found.back().what = WhatOf(a_ref, base, Kind::kOre);
+                    }
+                } else if (base->Is(RE::FormType::Furniture)) {
+                    if (const auto place = !a_ref->Is3DLoaded() ? std::nullopt : own ? own : PlaceKind(base)) {
+                        found.push_back({ a_ref->GetPosition(), *place, a_ref->GetFormID() });
+                    }
+                } else if (base->Is(RE::FormType::Static, RE::FormType::MovableStatic)) {
+                    if (const auto place = own ? own : PlaceKind(base); place && a_ref->Is3DLoaded()) {
+                        found.push_back({ a_ref->GetPosition(), *place, a_ref->GetFormID() });
                     }
                 } else if (a_ref->Is3DLoaded()) {
-                    if (const auto kind = ItemKind(base)) {
+                    if (const auto kind = own ? own : ItemKind(base)) {
                         // a quest's item is never clutter, whatever it looks like
                         const auto as = *kind == Kind::kClutter && a_ref->extraList.HasQuestObjectAlias() ? Kind::kLoot : *kind;
                         items.push_back({ a_ref->GetPosition(), as, a_ref->GetFormID() });
+                        items.back().what = What(base);
                         itemBases.push_back(base->GetFormID());
                     }
                 }
-                return RE::BSContainer::ForEachResult::kContinue;
-            });
-            // a harvest spot with the thing it gives lying on it too (Dynamic Things' firewood, straw: a flora and the item
-            // in one place) - one icon, the harvest spot's
-            for (std::size_t n = 0; n < items.size(); ++n) {
-                bool twin = false;
-                for (std::size_t h = 0; h < harvests.size() && !twin; ++h) {
-                    const auto& a = items[n].pos;
-                    const auto& b = harvests[h].pos;
-                    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-                    twin = dx * dx + dy * dy + dz * dz < 64.0f * 64.0f && (harvestGives[h] == itemBases[n] || harvests[h].kind == items[n].kind);
-                }
-                if (!twin) {
-                    statics.push_back(items[n]);
-                }
             }
-            statics.insert(statics.end(), harvests.begin(), harvests.end());
-            // the whole bodies: not those with an ash pile (their icon is on it)
-            for (const auto& b : bodies) {
-                if (!ashen.contains(b.id)) {
-                    statics.push_back(b);
+
+            void Finish()
+            {
+                // a harvest spot with the thing it gives lying on it too (Dynamic Things' firewood, straw: a flora and the item
+                // in one place) - one icon, the harvest spot's
+                for (std::size_t n = 0; n < items.size(); ++n) {
+                    bool twin = false;
+                    for (std::size_t h = 0; h < harvests.size() && !twin; ++h) {
+                        const auto& a = items[n].pos;
+                        const auto& b = harvests[h].pos;
+                        const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+                        twin = dx * dx + dy * dy + dz * dz < 64.0f * 64.0f && (harvestGives[h] == itemBases[n] || harvests[h].kind == items[n].kind);
+                    }
+                    if (!twin) {
+                        found.push_back(items[n]);
+                    }
                 }
+                found.insert(found.end(), harvests.begin(), harvests.end());
+                // the whole bodies: not those with an ash pile (their icon is on it)
+                for (const auto& b : bodies) {
+                    if (!ashen.contains(b.id)) {
+                        found.push_back(b);
+                    }
+                }
+                std::swap(statics, found);
+                Stop();
             }
+        } scan;
+
+        // all of it now (the local map opened: the game stands still)
+        void GatherStatics(RE::PlayerCharacter* a_player)
+        {
+            scan.Start(a_player);
+            scan.Step(a_player, -1.0);
         }
 
         // in a fight with the player or a follower right now, and not running from it
@@ -788,7 +1112,9 @@ namespace MiniMap
             }
         }
 
-        // what is left off by the icons' distance and (inside) by the loot's height: things to take on another storey
+        bool PerkHeld();  // below
+
+        // what is left off by the icons' distance, the perk the items need, and (inside) by the loot's height: things to take on another storey
         void Narrow(std::vector<Marker>& a_markers, const RE::NiPoint3& a_at, bool a_inside)
         {
             const auto& s = Settings::Map();
@@ -801,13 +1127,30 @@ namespace MiniMap
                 case Kind::kCreature:
                 case Kind::kDoor:
                 case Kind::kQuest:
+                case Kind::kLever:
+                case Kind::kTrap:
+                case Kind::kPuzzle:
+                case Kind::kCraft:
+                case Kind::kBed:
+                case Kind::kShrine:
+                case Kind::kPortal:
+                case Kind::kTable:
+                case Kind::kSeat:
+                case Kind::kFishing:
+                case Kind::kDig:
                     return false;
                 default:
-                    return true;
+                    return static_cast<std::size_t>(a_kind) < Icons::kCount;  // the player's own: always
                 }
             };
+            const bool only = s.favMode == 2 && !Favourites::Empty();  // only the favourites of nature, of the items (none picked yet: all)
+            const auto other = [&](const Marker& a_m) {
+                const bool nature = s.favNature && a_m.kind != Kind::kFishing && a_m.kind != Kind::kGather && Icons::Nature(a_m.kind);
+                return (nature || (s.favItems && Icons::Item(a_m.kind))) && !Favourites::Has(a_m.what);
+            };
+            const bool unseen = !PerkHeld();  // the items' icons need a perk (the setting) the character has not
             std::erase_if(a_markers, [&](const Marker& a_m) {
-                return (s.iconRange > 0.0f && a_m.pos.GetDistance(a_at) > s.iconRange) ||
+                return (unseen && Icons::Item(a_m.kind)) || (only && other(a_m)) || (s.iconRange > 0.0f && a_m.pos.GetDistance(a_at) > s.iconRange) ||
                        (a_inside && s.lootHeight > 0.0f && loot(a_m.kind) && std::abs(a_m.pos.z - a_at.z) > s.lootHeight);
             });
         }
@@ -888,6 +1231,9 @@ namespace MiniMap
             RE::NiPoint3        goal;            // where its way on the navmesh goes: the target, or before a door the spot one comes in by it
             bool                door = false;    // a door on the way (goal stays)
             bool                custom = false;  // the destination set on the world map (Set Destination), no quest's
+            RE::FormID          space = 0;       // ...set in another space than the character's (0: in this one): its way leads out of here
+            bool                ground = false;  // ......on the same ground (a city in a world of its own stands where it does in the big one): shown where it is
+            bool                known = true;    // ......else at the door its way leads to, once that is found
         };
         std::vector<QuestPoint> quests;  // main thread: gathered with the statics
 
@@ -902,6 +1248,30 @@ namespace MiniMap
             }
             const auto world = a_player->GetWorldspace();
             return world && a_ref->GetWorldspace() == world;
+        }
+
+        RE::FormID SpaceOf(RE::TESObjectCELL* a_cell, RE::TESWorldSpace* a_world)
+        {
+            return a_cell && a_cell->IsInteriorCell() ? a_cell->GetFormID() : a_world ? a_world->GetFormID() : 0;
+        }
+        RE::FormID SpaceOf(RE::TESObjectREFR* a_ref) { return SpaceOf(a_ref->GetParentCell(), a_ref->GetWorldspace()); }
+
+        // the world a city's stands in, laid out by the same numbers
+        const RE::TESWorldSpace* GroundOf(const RE::TESWorldSpace* a_world)
+        {
+            using Use = RE::TESWorldSpace::ParentUseFlag;
+            for (int i = 0; a_world && a_world->parentWorld && a_world->parentUseFlags.any(Use::kUseLandData, Use::kUseLODData) && i < 8; ++i) {
+                a_world = a_world->parentWorld;
+            }
+            return a_world;
+        }
+
+        bool SameGround(RE::TESObjectREFR* a_ref, RE::PlayerCharacter* a_player)
+        {
+            const auto cell = a_player->GetParentCell();
+            const auto its = a_ref->GetParentCell();
+            const auto world = a_ref->GetWorldspace();
+            return cell && !cell->IsInteriorCell() && !(its && its->IsInteriorCell()) && world && GroundOf(world) == GroundOf(a_player->GetWorldspace());
         }
 
         // where a door on a quest target's way lets out: its own teleport's marker, else what the way says
@@ -927,6 +1297,10 @@ namespace MiniMap
             }
             return pos;
         }
+
+        // a destination as it is meant: the world map's puts it on what it shows there - its rough land, or a paper map's sheet hung
+        // high in the sky - so its height may be anything
+        RE::NiPoint3 Grounded(RE::TESObjectREFR* a_marker);  // below
 
         void GatherQuests(RE::PlayerCharacter* a_player)
         {
@@ -979,13 +1353,17 @@ namespace MiniMap
                 }
                 if (at) {
                     const bool door = at != held.get();
-                    quests.push_back({ at->CreateRefHandle(), at->GetPosition(), quest->GetFullName() ? quest->GetFullName() : "", quest->GetFormID(), quest->IsActive(), beyond,
+                    quests.push_back({ at->CreateRefHandle(), at->GetPosition(), QuestText::Name(quest, target), quest->GetFormID(), quest->IsActive(), beyond,
                         door ? ApproachOf(at) : at->GetPosition(), door });
                 }
             }
-            // the destination set on the world map: where it is in this world space (the game shows it nowhere else either)
-            if (const auto marker = a_player->GetInfoRuntimeData().playerMapMarker.get(); marker && !marker->IsDisabled() && HereToo(marker.get(), a_player)) {
-                quests.push_back({ marker->CreateRefHandle(), marker->GetPosition(), Lang::T(Lang::S::Destination), 0, false, 0.0f, marker->GetPosition(), false, true });
+            // the destination set on the world map: in this world space, or out of it (from a city, a house: the way there)
+            if (const auto marker = a_player->GetInfoRuntimeData().playerMapMarker.get(); marker && !marker->IsDisabled()) {
+                const bool here = HereToo(marker.get(), a_player), ground = !here && SameGround(marker.get(), a_player);
+                const auto space = here ? 0 : SpaceOf(marker.get());
+                if (here || space) {
+                    quests.push_back({ marker->CreateRefHandle(), Grounded(marker.get()), Lang::T(Lang::S::Destination), 0, false, 0.0f, marker->GetPosition(), false, true, space, ground, here || ground });
+                }
             }
         }
 
@@ -993,8 +1371,11 @@ namespace MiniMap
         {
             RE::NiPoint3 target;  // where it ends (the target, or the door towards it)
             RE::NiPoint3 goal;    // where its walking path is searched to (QuestPoint::goal)
+            RE::FormID   space = 0;     // ...in another space than this (QuestPoint)
+            bool         known = true;
             std::string  name;      // the quest's, or the destination's (shown with the cursor over it)
             float        colour[3]{};
+            std::size_t  at = 0;  // ...of the quests
         };
 
         // ---- what a map picture needs from the game, taken on the main thread
@@ -1009,8 +1390,14 @@ namespace MiniMap
             float                     underwater = 0.0f;  // 1: the character's head under water (eased in and out)
             float                     waterLevel = 0.0f;  // ...the surface it is under
             RE::FormID                space = 0;
+            RE::FormID                trailSpace = 0;  // the space the way walked is kept for
             std::vector<Marker>       markers;
-            std::vector<std::pair<RE::NiPoint3, bool>> quests;  // where, and whether it is the destination set on the world map
+            struct Target
+            {
+                RE::NiPoint3 at;
+                bool         custom, known;  // the destination set on the world map; where to show it (QuestPoint)
+            };
+            std::vector<Target>                        quests;
             std::vector<Beam>                          beams;   // where the beams go
         };
 
@@ -1049,22 +1436,28 @@ namespace MiniMap
             const auto& look = Settings::Map().look;
             std::size_t n = 0;
             for (const auto& [quest, q] : nearest) {
-                Beam b{ q->pos, q->goal, q->name };
+                Beam b{ q->pos, q->goal, 0, true, q->name };
+                b.at = static_cast<std::size_t>(q - quests.data());
                 const float* c = n == 0 || !look.beamColours ? look.beamColor : kPalette[(n - 1) % std::size(kPalette)];
                 std::copy_n(c, 3, b.colour);
                 out.push_back(std::move(b));
                 ++n;
             }
             if (destination && Settings::Map().destinationBeam && Shown(Kind::kDestination)) {
-                Beam b{ destination->pos, destination->goal, destination->name };
+                Beam b{ destination->pos, destination->goal, destination->space, destination->known, destination->name };
+                b.at = static_cast<std::size_t>(destination - quests.data());
                 std::copy_n(look.destinationColor, 3, b.colour);
                 out.push_back(std::move(b));
             }
             return out;
         }
 
+        void TakeSun();
+        std::optional<RE::NiPoint3> DoorTo(const RE::NiPoint3& a_goal, RE::FormID a_space);  // below
+
         World TakeWorld(RE::PlayerCharacter* a_player, bool a_local)
         {
+            TakeSun();
             World w;
             w.player = a_player->GetPosition();
             w.tall = a_player->GetHeight() > 1.0f ? a_player->GetHeight() : 128.0f;
@@ -1085,6 +1478,7 @@ namespace MiniMap
                 w.waterLevel = a_player->GetWaterHeight();
             }
             w.space = MapMesh::CurrentSpace();
+            w.trailSpace = StaticsScan::SpaceNow(a_player);
             if (a_local) {
                 // the game paused: no fading, everything as it is
                 w.markers = statics;
@@ -1099,8 +1493,16 @@ namespace MiniMap
                     if (!q.door) {
                         q.goal = q.pos;
                     }
+                    if (q.custom) {
+                        q.pos = Grounded(ref.get());
+                    }
+                    if (q.space && !q.ground) {
+                        const auto door = DoorTo(q.goal, q.space);
+                        q.known = door.has_value();
+                        q.pos = door.value_or(q.pos);
+                    }
                 }
-                w.quests.emplace_back(q.pos, q.custom);
+                w.quests.push_back({ q.pos, q.custom, q.known });
             }
             w.beams = BeamTargets(w.player);
             return w;
@@ -1147,6 +1549,61 @@ namespace MiniMap
             }
         };
 
+        // towards the game's sun, as the maps have it: never lower than 45 degrees (or everything lies in the shade) nor higher
+        // than 70 (or nothing throws one); at night a light like the moon's. In steps, each glided over (SunGlide): it means the shadows drawn anew
+        // (Look::liveSun: as it moves, every frame)
+        SunGlide             sunGlide;  // main thread writes (TakeSun), under sunLock
+        std::mutex           sunLock;
+
+        // the sky's light as it is now: where from, and how much of the night is in it
+        std::pair<std::array<float, 3>, float> SkyLight()
+        {
+            std::scoped_lock guard(sunLock);
+            return { sunGlide.now, sunGlide.night };
+        }
+
+        // 0 by day, 1 at night, between the two while the sun rises and sets (the climate's own hours)
+        float NightNow(const RE::Sky* a_sky)
+        {
+            if (!a_sky) {
+                return 0.0f;
+            }
+            float rise[2]{ 5.0f, 8.0f }, set[2]{ 17.5f, 20.0f };
+            if (const auto climate = a_sky->currentClimate) {
+                const auto& t = climate->timing;  // in tens of minutes
+                if (t.sunrise.begin < t.sunrise.end && t.sunrise.end < t.sunset.begin && t.sunset.begin < t.sunset.end) {
+                    rise[0] = t.sunrise.begin / 6.0f, rise[1] = t.sunrise.end / 6.0f;
+                    set[0] = t.sunset.begin / 6.0f, set[1] = t.sunset.end / 6.0f;
+                }
+            }
+            const float hour = a_sky->currentGameHour;
+            const float day = std::min((hour - rise[0]) / (rise[1] - rise[0]), (set[1] - hour) / (set[1] - set[0]));
+            return 1.0f - std::clamp(day, 0.0f, 1.0f);
+        }
+
+        void TakeSun()  // main thread
+        {
+            constexpr std::array<float, 3> kNight{ -0.4511f, 0.5514f, 0.7018f };
+            const auto                     sky = RE::Sky::GetSingleton();
+            const auto                     sun = sky ? sky->sun : nullptr;
+            std::array<float, 3>           to = kNight;
+            RE::NiPoint3                   d;
+            if (sun && sky->root && sun->sunBaseNode && sky->mode.get() == RE::Sky::Mode::kFull) {
+                d = sun->sunBaseNode->world.translate - sky->root->world.translate;  // the disc on the sky's dome round the camera
+                const float far_ = d.Length(), flat = std::hypot(d.x, d.y);
+                if (std::isfinite(far_) && far_ > 1.0f && d.z > far_ * 0.02f) {
+                    const float up = std::clamp(std::atan2(d.z, flat), 0.7854f, 1.2217f);
+                    const float ax = flat > far_ * 0.01f ? d.x / flat : -0.6332f, ay = flat > far_ * 0.01f ? d.y / flat : 0.7740f;
+                    to = { ax * std::cos(up), ay * std::cos(up), std::sin(up) };
+                }
+            }
+            std::scoped_lock guard(sunLock);
+            const double     time = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (sunGlide.Step(to, NightNow(sky), Settings::Map().look.liveSun, time) && Settings::Map().debugLog) {
+                logger::info("the sun: its disc at {:.0f} {:.0f} {:.0f} from the camera, on the map from {:.2f} {:.2f} {:.2f}, hour {:.1f}, night {:.2f}", d.x, d.y, d.z, to[0], to[1], to[2], sky ? sky->currentGameHour : 0.0f, NightNow(sky));
+            }
+        }
+
         // the look and the cut of a picture (any thread: settings and a World only)
         MapMesh::View MeshView(const World& a_world, float a_w, float a_h)
         {
@@ -1162,28 +1619,34 @@ namespace MiniMap
             v.cutObjects = !a_world.inside;
             v.space = a_world.space;
             const auto& l = s.look;
-            for (int i = 0; i < 3; ++i) {
-                v.ground[i] = l.groundColor[i] * l.groundBrightness;
-                v.geometry[i] = l.geometryColor[i] * l.geometryBrightness;
-                v.roads[i] = l.roadColor[i];
-                v.water[i] = l.waterColor[i];
-            }
             v.ground[3] = l.groundOpacity;
             v.geometry[3] = l.geometryOpacity;
             v.lines[0] = l.grid ? l.gridSize : 0.0f;
             v.lines[1] = l.contours ? l.contourStep : 0.0f;
             v.lines[2] = l.lineStrength;
-            v.lines[3] = 0.0f;
+            v.lines[3] = l.shadows;
+            v.sun = !a_world.inside && !a_world.skyless;
+            v.smooth = l.smooth;
+            if (v.sun) {
+                const auto [from, night] = SkyLight();
+                std::ranges::copy(from, v.sunDir);
+                v.night = night;
+            }
             v.shade[0] = l.depthShade;
             v.shade[1] = a_world.inside ? 1.0f : 0.0f;
-            v.shade[2] = static_cast<float>(l.style);
             v.shade[3] = s.debugColours ? 1.0f : 0.0f;  // the diagnostics: coloured by what each surface is
             v.fadeTime = l.fadeTime;
             v.roads[3] = l.roads ? 1.0f + (l.roadWidth - 1.0f) * 150.0f : 0.0f;  // on; past 1: widened by that many world units
             v.water[3] = l.water ? 1.0f : 0.0f;
             v.under[0] = a_world.waterLevel;
             v.under[1] = l.water ? a_world.underwater : 0.0f;
+            v.under[2] = l.materials ? 1.0f : 0.0f;
             v.distant = l.distant;
+            v.leaves[3] = l.leafOpacity;
+            v.trees = l.trees;
+            v.farTrees = l.trees && l.farTrees;
+            v.plants = l.plants;
+            v.grass = l.grass;
             return v;
         }
 
@@ -1222,6 +1685,8 @@ namespace MiniMap
             int        count = 1;      // icons of its kind merged into it (close together on the picture)
             float      wx = 0, wy = 0; // where it is in the world (grouped by: the same whichever way the map turns)
             float      wz = 0;
+            RE::FormID what = 0;       // what the favourites know it by (a group: of one thing only), and it is one of them
+            bool       fav = false;
         };
         // on another level than the character (an upper floor, a cellar, a ledge above): dimmer the farther up or down
         float LevelShade(float a_dz)
@@ -1238,9 +1703,12 @@ namespace MiniMap
             float                        px = 0, py = 0;                      // the character on it
             std::vector<ScreenIcon>      icons;
             std::vector<ScreenIcon>      quests;         // quest targets (pulled onto the rim when past it)
+            std::vector<std::array<float, 3>> trail;     // the way walked: its dots (x, y, how opaque)
             std::vector<std::vector<P2>> beams;          // the beams to the quest targets (each from the character)
             std::vector<std::array<float, 3>> beamColours;  // ...each one's colour
             std::vector<std::string>          beamNames;    // ...and what it leads to
+            std::vector<std::size_t>          beamQuests;   // ...of the quests
+            std::vector<std::pair<bool, bool>> beamEnds;    // ...whether it begins at the character, ends at its target (else cut off by the picture's edge)
             int                               hoverBeam = -1;  // the local map: the beam under the cursor (its name shown by it)
             float                             hoverX = 0, hoverY = 0;
             float                        arrowAngle = 0.0f;
@@ -1248,20 +1716,25 @@ namespace MiniMap
             float                        alpha = 1.0f;   // the whole map: fading in or out
             float                        cursorX = -1.0f, cursorY = -1.0f;  // the local map: the menu's cursor (drawn over the map)
             bool                         padCursor = false;  // ...the gamepad's pick on the legend instead (no cursor drawn)
+            bool                         padRing = false;    // ...or its ring over the map
+            float                        ringOn = 0.0f;      // ...how far in its look over an icon (0..1)
             std::string                  title;          // the local map: where the character is (the minimap: its name under it, the setting)
             bool                         cleared = false;  // the place is cleared (the game's mark): "Cleared" under its name
             int                          hover = -1;     // the local map: the icon under the cursor (in icons, or in quests)
             bool                         hoverQuest = false;
             std::string                  hoverName;      // ...and what it is (a door: where it leads)
+            int                          hoverTele = 0;  // a quest's mark, the destination: its key goes there (1), pressed once (2), not now (3)
+            int                          hoverFav = 0;   // ...its key puts it into the favourites (1), takes it out (2), or there are several things in it (3)
             std::optional<MapMesh::View> view;
         };
         std::mutex frameLock;
-        Frame      frame;       // the minimap
-        Frame      localFrame;  // the local map
+        std::shared_ptr<const Frame> frame;       // the minimap
+        std::shared_ptr<const Frame> localFrame;  // the local map
 
         // ---- the beams' ways: the walking path over the navmesh (Pathing) while it is for that target and still runs
         // by the character, else straight (main thread)
         std::vector<Pathing::Found> pathsNow;  // the last paths found, with their targets
+        RE::FormID                  pathsSpace = 0;  // ...and the space they start in: the character's
         float                       sincePath = 1.0f;
 
         // how far a point is from a leg of a path: across (x, y), and what it is over or under the leg there past a
@@ -1275,106 +1748,122 @@ namespace MiniMap
             return std::sqrt(x * x + y * y) + dz;
         }
 
-        // a way from where the character is now: the rest of a_path from its leg nearest to the character (among the
-        // first a_legs), then straight on to the target where the way came short of it; none: the character left it (no
-        // leg within a_off)
-        std::optional<std::vector<RE::NiPoint3>> Along(const RE::NiPoint3& a_player, const std::vector<RE::NiPoint3>& a_path, std::size_t a_legs, const RE::NiPoint3& a_target, float a_off = 400.0f)
+        // a way from where the character is now: the rest of a_path from its leg nearest to the character (among those that start
+        // within a_ahead of its beginning); none: the character left it (no leg within a_off)
+        std::optional<std::vector<RE::NiPoint3>> Along(const RE::NiPoint3& a_player, const std::vector<RE::NiPoint3>& a_path, float a_ahead, float a_off)
         {
             std::size_t leg = 0;
-            float       best = FLT_MAX;
-            for (std::size_t i = 0; i + 1 < a_path.size() && i < a_legs; ++i) {
+            float       best = FLT_MAX, along = 0.0f;
+            for (std::size_t i = 0; i + 1 < a_path.size() && along < a_ahead; ++i) {
                 if (const float d = ToSegment(a_player, a_path[i], a_path[i + 1]); d < best) {
                     best = d;
                     leg = i;
                 }
+                along += a_path[i].GetDistance(a_path[i + 1]);
             }
             if (best >= a_off) {
                 return std::nullopt;
             }
             std::vector<RE::NiPoint3> out{ a_player };
             out.insert(out.end(), a_path.begin() + static_cast<std::ptrdiff_t>(leg) + 1, a_path.end());
-            if (out.back().GetDistance(a_target) > 1.0f) {
-                out.push_back(a_target);
-            }
             return out;
         }
 
+        const Pathing::Found* WayTo(const RE::NiPoint3& a_goal, RE::FormID a_space)  // a_space 0: in this one
+        {
+            for (const auto& f : pathsNow) {
+                if (f.path.size() >= 2 && f.goal.space == (a_space ? a_space : pathsSpace) && f.goal.at.GetDistance(a_goal) < 200.0f) {
+                    return &f;
+                }
+            }
+            return nullptr;
+        }
+
+        RE::NiPoint3 Grounded(RE::TESObjectREFR* a_marker)
+        {
+            auto       at = a_marker->GetPosition();
+            const auto cell = a_marker->GetParentCell();
+            if (cell && cell->IsInteriorCell()) {
+                return at;
+            }
+            const auto space = SpaceOf(a_marker);
+            float      land = 0.0f;
+            const auto off = [&](float a_ground) { return at.z > a_ground + 2500.0f || at.z < a_ground - 300.0f; };  // (over it may be a bridge, a tower)
+            if (const auto tes = RE::TES::GetSingleton(); space == pathsSpace && tes && tes->GetLandHeight(at, land)) {
+                at.z = off(land) ? land : at.z;
+            } else if (const auto f = WayTo(at, space); f && off(f->height)) {
+                at.z = f->height;
+            }
+            return at;
+        }
+
+        // the door the way to another space leaves this one by
+        std::optional<RE::NiPoint3> DoorTo(const RE::NiPoint3& a_goal, RE::FormID a_space)
+        {
+            const auto f = WayTo(a_goal, a_space);
+            return f ? std::optional{ f->path.back() } : std::nullopt;
+        }
+
+        // empty: not known (yet)
         std::vector<RE::NiPoint3> BeamWay(const RE::NiPoint3& a_player, const Beam& a_beam)
         {
-            for (const auto& [target, path] : pathsNow) {
-                if (path.size() < 2 || target.GetDistance(a_beam.goal) >= 200.0f) {
-                    continue;
+            if (const auto f = WayTo(a_beam.goal, a_beam.space)) {
+                auto way = Along(a_player, f->path, 2000.0f, 400.0f);
+                if (!way) {
+                    // the character left it (a new one is on its way): still along it from its nearest leg - straight to the target
+                    // would cut through the walls
+                    way = Along(a_player, f->path, FLT_MAX, FLT_MAX);
                 }
-                if (auto way = Along(a_player, path, 8, a_beam.target)) {
-                    return std::move(*way);
+                // the last steps to a target the navmesh does not quite reach; far off it (up a cliff): the way ends where one can walk to
+                if ((f->there ? f->gap < 1500.0f : a_beam.target.GetDistance(way->back()) < 300.0f) && way->back().GetDistance(a_beam.target) > 1.0f) {
+                    way->push_back(a_beam.target);
                 }
-                // the character left it (a new one is on its way): still along it from its nearest leg - straight to the
-                // target would cut through the walls
-                return std::move(*Along(a_player, path, path.size(), a_beam.target, FLT_MAX));
+                return std::move(*way);
             }
-            return { a_player, a_beam.target };
+            return a_beam.space || Pathing::Walkable(pathsSpace) ? std::vector<RE::NiPoint3>{} : std::vector{ a_player, a_beam.target };
         }
 
-        float Length(const std::vector<RE::NiPoint3>& a_way)
-        {
-            float out = 0.0f;
-            for (std::size_t i = 1; i < a_way.size(); ++i) {
-                out += a_way[i - 1].GetDistance(a_way[i]);
-            }
-            return out;
-        }
-
-        // new paths taken in; a beam keeps the way it took while that still runs by the character and is not clearly
-        // longer than the new one (at a fork of two near-equal ways it does not flip with every step)
+        // main thread: the ways asked for twice a second, and taken in as they come
         std::uint64_t pathsVersion = 0;
 
-        void TakePaths(const RE::NiPoint3& a_player)
+        void TakePaths()
         {
-            const auto version = Pathing::Version();
-            if (version == pathsVersion) {
-                return;
+            if (const auto version = Pathing::Version(); version != pathsVersion) {
+                pathsVersion = version;
+                pathsNow = Pathing::Paths();
             }
-            pathsVersion = version;
-            auto fresh = Pathing::Paths();
-            for (auto& f : fresh) {
-                for (const auto& old : pathsNow) {
-                    if (f.path.size() < 2 || old.path.size() < 2 || old.target.GetDistance(f.target) >= 200.0f) {
-                        continue;
-                    }
-                    const auto was = Along(a_player, old.path, 8, f.target);
-                    const auto now = Along(a_player, f.path, 8, f.target);
-                    if (was && now && Length(*was) <= Length(*now) * 1.15f + 150.0f) {
-                        f.path = old.path;
-                    }
-                    break;
-                }
-            }
-            pathsNow = std::move(fresh);
         }
 
-        // main thread: the navmeshes kept up to date and new paths asked for twice a second
         void UpdatePath(RE::PlayerCharacter* a_player, float a_dt, bool a_now)
         {
-            if (!Settings::Map().questBeam || quests.empty()) {
+            const auto marked = std::ranges::find(quests, true, &QuestPoint::custom);
+            if (quests.empty() || (!Settings::Map().questBeam && marked == quests.end())) {
                 return;
             }
             sincePath += a_dt;
-            if (sincePath >= 0.5f || a_now) {
+            if (const auto space = SpaceOf(a_player->GetParentCell(), a_player->GetWorldspace()); space && (sincePath >= 0.5f || a_now || space != pathsSpace)) {
                 sincePath = 0.0f;
-                Pathing::Update(a_player);
-                std::vector<RE::NiPoint3> goals;
-                for (const auto& beam : BeamTargets(a_player->GetPosition())) {
-                    goals.push_back(beam.goal);
+                if (space != pathsSpace) {
+                    pathsSpace = space;
+                    pathsNow.clear();
+                    Pathing::Clear();
                 }
-                Pathing::Request(a_player->GetPosition(), goals);
+                std::vector<Pathing::Goal> goals;
+                for (const auto& beam : BeamTargets(a_player->GetPosition())) {
+                    goals.push_back({ beam.goal, beam.space ? beam.space : space, marked != quests.end() && beam.at == static_cast<std::size_t>(marked - quests.begin()) });
+                }
+                if (marked != quests.end() && std::ranges::none_of(goals, &Pathing::Goal::loose)) {  // its beam off: the ground under it all the same
+                    goals.push_back({ marked->goal, marked->space ? marked->space : space, true });
+                }
+                Pathing::Request(space, a_player->GetPosition(), goals);
             }
-            TakePaths(a_player->GetPosition());
+            TakePaths();
         }
 
         void ClearFrame()
         {
             std::scoped_lock lock(frameLock);
-            frame = {};
+            frame = nullptr;
         }
 
         // how far into its group each icon is (0: on its own, 1: merged), eased over a moment: icons slide together
@@ -1429,7 +1918,7 @@ namespace MiniMap
                 if (s.groupIcons) {
                     for (std::size_t g = 0; g < groups.size(); ++g) {
                         const float dx = first[g].first - i.wx, dy = first[g].second - i.wy;
-                        if (a_icons[groups[g][0]].kind == i.kind && dx * dx + dy * dy < reach * reach) {
+                        if (a_icons[groups[g][0]].kind == i.kind && a_icons[groups[g][0]].fav == i.fav && dx * dx + dy * dy < reach * reach) {
                             at = g;
                             break;
                         }
@@ -1445,17 +1934,20 @@ namespace MiniMap
 
             std::vector<ScreenIcon> out;
             // a group's icon: at its middle, holding a_count, seen as much as a_seen
-            const auto merged = [&](const ScreenIcon& a_like, float a_x, float a_y, int a_count, float a_alpha, float a_shade, float a_seen) {
+            const auto merged = [&](const ScreenIcon& a_like, float a_x, float a_y, const std::vector<std::size_t>& a_members, float a_alpha, float a_shade, float a_seen) {
                 ScreenIcon g = a_like;
+                if (!std::ranges::all_of(a_members, [&](std::size_t a_n) { return a_icons[a_n].what == a_like.what; })) {
+                    g.what = 0;  // several things
+                }
                 g.x = a_x;
                 g.y = a_y;
-                g.count = a_count;
+                g.count = static_cast<int>(a_members.size());
                 g.alpha = a_alpha * a_seen;
                 g.shade = a_shade;
                 out.push_back(g);
             };
             // icons parting from a group gone: by the middle they leave (to a few units), their group fading out there
-            std::map<std::tuple<int, int, int, Kind>, std::vector<std::size_t>> parting;
+            std::map<std::tuple<int, int, int, Kind, bool>, std::vector<std::size_t>> parting;
 
             for (const auto& members : groups) {
                 const bool together = members.size() > 1;
@@ -1494,7 +1986,7 @@ namespace MiniMap
                     const auto& j = state.of[i.id];
                     if (j.p > 0.0f) {
                         const auto q = [](float a_v) { return static_cast<int>(std::lround(a_v / 8.0f)); };
-                        parting[{ q(j.cx), q(j.cy), q(j.cz), i.kind }].push_back(members[0]);
+                        parting[{ q(j.cx), q(j.cy), q(j.cz), i.kind, i.fav }].push_back(members[0]);
                     } else {
                         out.push_back(i);
                     }
@@ -1516,7 +2008,7 @@ namespace MiniMap
                     }
                 }
                 if (fadeIn > 0.0f) {
-                    merged(a_icons[members[0]], gx, gy, static_cast<int>(members.size()), alpha, shade, fadeIn);
+                    merged(a_icons[members[0]], gx, gy, members, alpha, shade, fadeIn);
                 }
             }
             for (const auto& [where, members] : parting) {
@@ -1538,7 +2030,7 @@ namespace MiniMap
                     out.push_back(i);
                 }
                 if (fadeIn > 0.0f) {
-                    merged(a_icons[members[0]], gx, gy, static_cast<int>(members.size()), alpha, shade, fadeIn);
+                    merged(a_icons[members[0]], gx, gy, members, alpha, shade, fadeIn);
                 }
             }
             // what left the picture is forgotten
@@ -1564,6 +2056,17 @@ namespace MiniMap
         template <class ToScreen, class Inside, class Rim>
         void PlaceMarkers(Frame& a_f, const World& a_world, float a_pxPerUnit, ToScreen&& a_toScreen, Inside&& a_inside, Rim&& a_rim)
         {
+            if (const auto& s = Settings::Map(); s.trail && a_world.trailSpace) {
+                // the way walked: a dot about every ten px, at steps that double as the map zooms out (so they stay put on the ground)
+                const float apart = 10.0f * screenH / 1080.0f / std::max(a_pxPerUnit, 1e-6f);
+                const float step = 32.0f * std::exp2(std::ceil(std::log2(std::max(apart / 32.0f, 1.0f))));
+                for (const auto& dot : Trail::Dots(a_world.trailSpace, step, s.trailLength)) {
+                    const auto [x, y] = a_toScreen(dot.pos);
+                    if (const float edge = a_inside(x, y); edge > 0.0f) {
+                        a_f.trail.push_back({ x, y, edge * (1.0f - 0.8f * std::clamp(dot.age, 0.0f, 1.0f)) });
+                    }
+                }
+            }
             for (const auto& m : a_world.markers) {
                 if (!Shown(m.kind)) {
                     continue;
@@ -1575,46 +2078,80 @@ namespace MiniMap
                 }
                 const auto [x, y] = a_toScreen(m.pos);
                 if (const float edge = a_inside(x, y); edge > 0.0f) {
-                    a_f.icons.push_back({ x, y, m.kind, m.alpha * edge * above, LevelShade(m.pos.z - a_world.player.z), m.id, 1, m.pos.x, m.pos.y, m.pos.z });
+                    a_f.icons.push_back({ x, y, m.kind, m.alpha * edge * above, LevelShade(m.pos.z - a_world.player.z), m.id, 1, m.pos.x, m.pos.y, m.pos.z, m.what, Settings::Map().favMode != 0 && m.what && Favourites::Has(m.what) });
                 }
             }
             GroupIcons(a_f.icons, a_pxPerUnit, a_f.local, a_toScreen);
             for (std::size_t i = 0; i < a_world.quests.size(); ++i) {
-                const auto& [q, custom] = a_world.quests[i];
+                const auto& [q, custom, known] = a_world.quests[i];
                 const auto kind = custom ? Kind::kDestination : Kind::kQuest;
-                if (!Shown(kind)) {
+                if (!known || !Shown(kind)) {
                     continue;
                 }
                 const auto [x, y] = a_rim(a_toScreen(q));
                 a_f.quests.push_back({ x, y, kind, 1.0f, LevelShade(q.z - a_world.player.z), static_cast<RE::FormID>(i) });
             }
-            // the beams: along their ways, on the screen, ending where they leave the picture
+            // the beams: all of their ways that is on the picture - they leave it and come back, begin and end off it. The local
+            // map's a little past the screen's edges, so that they do not fade there
+            const float past = a_f.local ? 60.0f * screenH / 1080.0f : 0.0f;
+            const auto  on = [&](const P2& a_p) {
+                return a_f.local ? a_p.first > a_f.mx0 - past && a_p.first < a_f.mx1 + past && a_p.second > a_f.my0 - past && a_p.second < a_f.my1 + past : a_inside(a_p.first, a_p.second) > 0.0f;
+            };
+            const auto edge = [&](P2 a_in, P2 a_out) {
+                for (int k = 0; k < 12; ++k) {
+                    const P2 mid{ (a_in.first + a_out.first) * 0.5f, (a_in.second + a_out.second) * 0.5f };
+                    (on(mid) ? a_in : a_out) = mid;
+                }
+                return a_in;
+            };
             for (const auto& beam : a_world.beams) {
-                const auto      way = BeamWay(a_world.player, beam);
+                const auto way = beam.known ? BeamWay(a_world.player, beam) : std::vector<RE::NiPoint3>{};
+                if (way.size() < 2) {
+                    continue;
+                }
                 std::vector<P2> line;
-                P2              prev = a_toScreen(way[0]);
-                const bool      clip = a_inside(prev.first, prev.second) > 0.0f;  // the character off the picture: the picture's own clip does
-                line.push_back(prev);
+                bool            whole = false;  // the part begins at the character
+                const auto      end = [&](bool a_target) {
+                    if (line.size() >= 2) {
+                        a_f.beams.push_back(std::move(line));
+                        a_f.beamColours.push_back({ beam.colour[0], beam.colour[1], beam.colour[2] });
+                        a_f.beamNames.push_back(beam.name);
+                        a_f.beamQuests.push_back(beam.at);
+                        a_f.beamEnds.push_back({ whole, a_target });
+                    }
+                    line.clear();
+                    whole = false;
+                };
+                P2   prev = a_toScreen(way[0]);
+                bool was = on(prev);
+                if (was) {
+                    line.push_back(prev);
+                    whole = true;
+                }
                 for (std::size_t i = 1; i < way.size(); ++i) {
-                    const P2 next = a_toScreen(way[i]);
-                    if (!clip || a_inside(next.first, next.second) > 0.0f) {
-                        line.push_back(next);
+                    const P2 to = a_toScreen(way[i]), from = prev;
+                    // a leg that may cross a corner of the picture between two ends off it: in steps
+                    const bool near_ = std::max(from.first, to.first) > a_f.mx0 - past && std::min(from.first, to.first) < a_f.mx1 + past && std::max(from.second, to.second) > a_f.my0 - past &&
+                                       std::min(from.second, to.second) < a_f.my1 + past;
+                    const int steps = near_ && !(was && on(to)) ? std::clamp(static_cast<int>(std::hypot(to.first - from.first, to.second - from.second) / 12.0f), 1, 400) : 1;
+                    for (int s = 1; s <= steps; ++s) {
+                        const float t = static_cast<float>(s) / static_cast<float>(steps);
+                        const P2    next{ from.first + (to.first - from.first) * t, from.second + (to.second - from.second) * t };
+                        const bool  is = on(next);
+                        if (is) {
+                            if (!was) {
+                                line.push_back(edge(next, prev));
+                            }
+                            line.push_back(next);
+                        } else if (was) {
+                            line.push_back(edge(prev, next));
+                            end(false);
+                        }
+                        was = is;
                         prev = next;
-                        continue;
                     }
-                    P2 in = prev, out = next;  // the edge between them
-                    for (int k = 0; k < 14; ++k) {
-                        const P2 mid{ (in.first + out.first) * 0.5f, (in.second + out.second) * 0.5f };
-                        (a_inside(mid.first, mid.second) > 0.0f ? in : out) = mid;
-                    }
-                    line.push_back(in);
-                    break;
                 }
-                if (line.size() >= 2) {
-                    a_f.beams.push_back(std::move(line));
-                    a_f.beamColours.push_back({ beam.colour[0], beam.colour[1], beam.colour[2] });
-                    a_f.beamNames.push_back(beam.name);
-                }
+                end(true);
             }
         }
 
@@ -1695,6 +2232,9 @@ namespace MiniMap
             o.Fill(view);
             FogLook(view, Settings::Map().fog && Settings::Map().fogMinimap);
             view.range = MinimapReach(a_world.inside);
+            // turned in between two pictures: a square's corners need room, a circle hardly any
+            view.round = f.round;
+            view.margin = f.round ? 0.02f : 0.05f;
             f.view = view;
             return f;
         }
@@ -1704,6 +2244,7 @@ namespace MiniMap
         {
             bool         open = false;
             RE::NiPoint3 centre;
+            bool         inside = false;
             float        range = 0.0f;  // world units from the centre to the top edge
             float        yaw = 0.0f;    // turned (radians, 0: north up) and tilted (radians over the floor) - the rotate key held
             float        tilt = 0.0f;
@@ -1720,6 +2261,9 @@ namespace MiniMap
         Local local;
         bool  turnHeld = false;   // main thread: the rotate key held (its modifier checked when used)
         bool  viewReset = false;  // R on the local map: north up, the tilt as set
+        bool  markAsked = false;  // the destination to be put under the cursor (its key)
+        bool  teleAsked = false;  // to go to the mark under the cursor (its key)
+        bool  favAsked = false;   // the thing under the cursor to go in or out of the favourites (its key)
         bool  Held(std::uint32_t a_code);  // below: a key held now
         float rawX = 0.0f, rawY = 0.0f;  // main thread: the mouse's movement since the last map update
         // keys moving the local map, held: W A S D and the arrows
@@ -1786,16 +2330,19 @@ namespace MiniMap
         struct Legend
         {
             float x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // the panel
-            float top = 0, row = 0;                 // the first row's top, a row's height
+            float row = 0;                          // a row's height
+            float head = 0;                         // its title's height: the panel's, folded
             float buttons = 0;                      // the buttons' top (show all, hide all)
-            bool  open = true;                      // unfolded (else its title only)
+            bool  open = true;                      // unfolded (else its title only)...
+            float shown = 1.0f;                     // ...and how far it is, 0 .. 1: it folds and unfolds smoothly
             // the fold button, in its title's row on the right
             void FoldBox(float& a_x0, float& a_y0, float& a_x1, float& a_y1) const
             {
-                const float s = row * 0.85f;
-                a_x1 = x1 - row * 0.3f;
+                // whole pixels, as far from the panel's top as from its side
+                const float s = std::round(row * 0.425f) * 2.0f, gap = std::round((head - s) * 0.5f);
+                a_x1 = x1 - gap;
                 a_x0 = a_x1 - s;
-                a_y0 = y0 + (top - y0 - s) * 0.5f;
+                a_y0 = y0 + gap;
                 a_y1 = a_y0 + s;
             }
             bool Fold(float a_x, float a_y) const
@@ -1806,15 +2353,56 @@ namespace MiniMap
             }
 
             bool In(float a_x, float a_y) const { return a_x >= x0 && a_x <= x1 && a_y >= y0 && a_y <= y1; }
-            // the row (icon kind) at a point, -1 = none
+            // its rows: the groups' titles, under each its kinds - of the group unfolded, and of one still folding
+            struct Row
+            {
+                float y = 0;
+                int   group = 0, kind = -1;  // -1: the group's title
+                bool  live = true;           // can be picked: not of a group on its way out
+            };
+            std::array<Row, Icons::kMost + Icons::kGroups> rows{};
+            int                                             count = 0;
+            struct
+            {
+                float y0 = 0, y1 = 0;  // where its kinds show: uncovered from the top
+                float shown = 0;       // how far it is unfolded
+            } under[Icons::kGroups];
+
+            // the row at a point, -1 = none
             int At(float a_x, float a_y) const
             {
-                if (!open || !In(a_x, a_y) || a_y < top) {
+                if (!open || !In(a_x, a_y)) {
                     return -1;
                 }
-                const int i = static_cast<int>((a_y - top) / row);
-                return i < static_cast<int>(Icons::kCount) ? i : -1;
+                for (int i = 0; i < count; ++i) {
+                    const auto& r = rows[i];
+                    if (r.live && a_y >= r.y && a_y < r.y + row && (r.kind < 0 || a_y < under[r.group].y1)) {
+                        return i;
+                    }
+                }
+                return -1;
             }
+            // the rows that can be picked, one after another (the gamepad): how many, the a_n-th (from 0) of them
+            int Picks() const { return static_cast<int>(std::count_if(rows.begin(), rows.begin() + count, [](const Row& a_r) { return a_r.live; })); }
+            int Pick(int a_n) const
+            {
+                for (int i = 0; i < count; ++i) {
+                    if (rows[i].live && a_n-- == 0) {
+                        return i;
+                    }
+                }
+                return -1;
+            }
+            // a group's switch, at the right of its title: all of it shown or hidden
+            void SwitchBox(const Row& a_r, float& a_x0, float& a_y0, float& a_x1, float& a_y1) const
+            {
+                const float w = std::round(row * 0.5f) * 2.0f, h = std::round(row * 0.27f) * 2.0f;
+                a_x1 = x1 - std::round(row * 0.4f);
+                a_x0 = a_x1 - w;
+                a_y0 = a_r.y + (row - h) * 0.5f;
+                a_y1 = a_y0 + h;
+            }
+            bool OnSwitch(float a_x) const { return a_x >= x1 - row * 1.6f; }
             // the button at a point: 0 show all, 1 hide all, -1 none
             int Button(float a_x, float a_y) const
             {
@@ -1831,17 +2419,77 @@ namespace MiniMap
             }
         };
 
+        std::atomic<float> legendShown = 1.0f;  // moved by the drawing (StepLegend), read by the clicks too
+        std::atomic<float> groupShown[Icons::kGroups]{};
+
+        // how many of a group are shown: 0 none, 1 some, 2 all; and all of them switched: off if all were on, else on
+        int GroupState(int a_group)
+        {
+            const auto kinds = Icons::Of(static_cast<Icons::Group>(a_group));
+            const auto on = std::ranges::count_if(kinds, [](Kind a_k) { return Shown(a_k); });
+            return on == 0 ? 0 : on == std::ssize(kinds) ? 2 : 1;
+        }
+
+        void SwitchGroup(int a_group)
+        {
+            const bool on = GroupState(a_group) != 2;
+            for (const auto kind : Icons::Of(static_cast<Icons::Group>(a_group))) {
+                Settings::Map().show[static_cast<std::size_t>(kind)] = on;
+            }
+        }
+
+        // once a drawn frame of the local map: the legend on towards folded or unfolded; the menu just opened: there at once
+        void StepLegend()
+        {
+            static auto last = std::chrono::steady_clock::time_point{};
+            const auto  now = std::chrono::steady_clock::now();
+            const float passed = std::chrono::duration<float>(now - std::exchange(last, now)).count();
+            const float step = passed / 0.22f;
+            const auto  towards = [&](std::atomic<float>& a_at, bool a_open) {
+                const float to = a_open ? 1.0f : 0.0f, at = a_at.load();
+                a_at = passed > 0.4f ? to : at < to ? std::min(at + step, to) : std::max(at - step, to);
+            };
+            towards(legendShown, Settings::Map().legendOpen);
+            for (int g = 0; g < static_cast<int>(Icons::kGroups); ++g) {
+                towards(groupShown[g], Settings::Map().legendGroup == g);
+            }
+        }
+
         Legend LegendOf(float a_mx1, float a_my0, float a_k)
         {
             Legend l;
-            l.row = 30.0f * a_k;
-            l.x1 = a_mx1 - std::max(28.0f * a_k, CompassRoom(a_k) + 8.0f * a_k);  // clear of the compass's east
+            // on whole pixels: what is centred in a row is centred to the pixel
+            l.row = std::round(15.0f * a_k) * 2.0f;
+            l.head = std::round(20.0f * a_k) * 2.0f;
+            l.x1 = std::round(a_mx1 - std::max(28.0f * a_k, CompassRoom(a_k) + 8.0f * a_k));  // clear of the compass's east
             l.open = Settings::Map().legendOpen;
-            l.x0 = l.x1 - 250.0f * a_k;
-            l.y0 = a_my0 + 90.0f * a_k;
-            l.top = l.y0 + 44.0f * a_k;  // under its title
-            l.buttons = l.top + l.row * static_cast<float>(Icons::kCount) + 8.0f * a_k;
-            l.y1 = l.open ? l.buttons + l.row + 10.0f * a_k : l.top - 4.0f * a_k;
+            l.x0 = l.x1 - std::round(250.0f * a_k);
+            l.y0 = std::round(a_my0 + 90.0f * a_k);
+            const auto smooth = [](float a_t) { return a_t * a_t * (3.0f - 2.0f * a_t); };
+            float      y = l.y0 + l.head;
+            for (int g = 0; g < static_cast<int>(Icons::kGroups); ++g) {
+                const auto kinds = Icons::Of(static_cast<Icons::Group>(g));
+                if (kinds.empty()) {
+                    continue;  // none of the player's own
+                }
+                l.rows[l.count++] = { y, g, -1, true };
+                y += l.row;
+                auto& u = l.under[g];
+                u.shown = smooth(groupShown[g].load());
+                u.y0 = y;
+                const bool out = Settings::Map().legendGroup != g;
+                if (u.shown > 0.0f || !out) {
+                    for (const auto kind : kinds) {
+                        l.rows[l.count++] = { y, g, static_cast<int>(kind), !out };
+                        y += l.row;
+                    }
+                }
+                y = u.y1 = std::round(u.y0 + l.row * static_cast<float>(kinds.size()) * u.shown);
+            }
+            l.buttons = y + std::round(6.0f * a_k);
+            const float t = legendShown.load();
+            l.shown = smooth(t);
+            l.y1 = std::lerp(l.y0 + l.head, l.buttons + l.row + l.row * 0.2f, l.shown);  // as much under the buttons as beside them
             return l;
         }
 
@@ -1922,30 +2570,9 @@ namespace MiniMap
 
         // the map only with an item carried (the setting): the item found by its id when that changes, the inventory looked
         // into once a second. An id that finds nothing does not lock the map away (the menu says it is not found)
-        std::string Trim(std::string_view a_s)
-        {
-            const auto first = a_s.find_first_not_of(" \t\r\n");
-            const auto last = a_s.find_last_not_of(" \t\r\n");
-            return first == std::string_view::npos ? std::string() : std::string(a_s.substr(first, last - first + 1));
-        }
-
         RE::TESBoundObject* FindItem(std::string_view a_id)
         {
-            RE::TESForm* form = nullptr;
-            if (const auto bar = a_id.find('|'); bar != std::string_view::npos) {
-                // "Plugin.esp|0x800": the form id within that plugin
-                const auto  plugin = Trim(a_id.substr(0, bar));
-                const auto  number = Trim(a_id.substr(bar + 1));
-                RE::FormID  id = 0;
-                const char* first = number.data() + (number.starts_with("0x") || number.starts_with("0X") ? 2 : 0);
-                const auto  dh = RE::TESDataHandler::GetSingleton();
-                const auto  file = dh ? dh->LookupModByName(plugin) : nullptr;
-                if (file && std::from_chars(first, number.data() + number.size(), id, 16).ec == std::errc{}) {
-                    form = dh->LookupForm(id & (file->IsLight() ? 0xFFF : 0xFFFFFF), plugin);
-                }
-            } else if (!a_id.empty()) {
-                form = RE::TESForm::LookupByEditorID(a_id);
-            }
+            const auto form = Forms::Find(a_id);
             return form ? form->As<RE::TESBoundObject>() : nullptr;
         }
 
@@ -1970,7 +2597,7 @@ namespace MiniMap
                 return carried;
             }
             itemNext = now + std::chrono::seconds(1);
-            if (auto id = Trim(Settings::NeedItemId()); id != itemFor) {
+            if (auto id = Forms::Trim(Settings::NeedItemId()); id != itemFor) {
                 itemFor = std::move(id);
                 item = FindItem(itemFor);
                 if (!item && !itemFor.empty()) {
@@ -1986,6 +2613,36 @@ namespace MiniMap
             const auto it = counts.find(item);
             carried = it != counts.end() && it->second > 0;
             return carried;
+        }
+
+        // the items' icons only with a perk (the setting): the character looked at once a second. An id that finds no perk
+        // hides nothing (the menu says it is not found)
+        bool PerkHeld()
+        {
+            static std::string                           sought = "\n";
+            static RE::BGSPerk*                          perk = nullptr;
+            static bool                                  held = true;
+            static std::chrono::steady_clock::time_point next{};
+            if (!Settings::Map().needPerk) {
+                next = {};
+                return true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next) {
+                return held;
+            }
+            next = now + std::chrono::seconds(1);
+            if (auto id = Forms::Trim(Settings::NeedPerkId()); id != sought) {
+                sought = std::move(id);
+                const auto form = Forms::Find(sought);
+                perk = form ? form->As<RE::BGSPerk>() : nullptr;
+                if (!perk && !sought.empty()) {
+                    logger::warn("the perk the items' icons need ('{}') is not found: they stay shown", sought);
+                }
+            }
+            const auto player = RE::PlayerCharacter::GetSingleton();
+            held = !perk || !player || player->HasPerk(perk);
+            return held;
         }
 
         // Helps To Have A Map (its plugin loaded): the map only with one of its maps for where the character is, as that
@@ -2165,7 +2822,10 @@ namespace MiniMap
         // the icon under the cursor (the nearest within its badge) and its name
         void Hover(Frame& a_f, float a_x, float a_y, float a_k)
         {
-            const float reach = 11.0f * a_k * Settings::Map().iconSize;
+            float reach = 11.0f * a_k * Settings::Map().iconSize;
+            if (a_f.padRing) {
+                reach = std::max(reach, kRingRadius * a_k);  // whatever lies inside the ring
+            }
             float       best = reach * reach;
             const auto  look = [&](const std::vector<ScreenIcon>& a_list, bool a_quest) {
                 for (std::size_t i = 0; i < a_list.size(); ++i) {
@@ -2233,14 +2893,26 @@ namespace MiniMap
         void CloseLocal()
         {
             ShowGameCursor(true);
+            if (auto& s = Settings::Map(); local.open && s.rememberView) {
+                // how it was looked at, for the next time; on its way back (R): there already
+                const float yaw = local.returning ? 0.0f : local.yaw;
+                const float tilt = local.returning || std::abs(local.tilt - s.minimapTilt * kDeg) < 0.002f ? 0.0f : local.tilt;
+                float&      range = local.inside ? s.localRangeInside : s.localRange;
+                if (std::abs(yaw - s.localYaw) > 0.001f || std::abs(tilt - s.localTilt) > 0.001f || std::abs(range - local.range) > 1.0f) {
+                    range = local.range;
+                    s.localYaw = yaw;
+                    s.localTilt = tilt;
+                    Settings::Save();
+                }
+            }
             local.open = false;
             overWorld = false;
             openAsked = false;
             std::scoped_lock lock(frameLock);
-            localFrame = {};
+            localFrame = nullptr;
         }
 
-        // main thread, every frame of the map menu: switched to the game's local map, it closes and ours opens instead
+        // main thread, every frame of the map menu: switched to the game's local map, ours opens over it instead
         // (the game's then never runs: no markers of its own picked under the cursor behind ours)
         bool switching = false;
         // the world map asked for from ours (M): the map menu opens on the local map inside, so it is switched to the
@@ -2248,6 +2920,8 @@ namespace MiniMap
         bool worldWanted = false;
         int  worldWait = 0;          // frames the switch has been waited for
         bool mapSawWorld = false;    // the map menu has shown its world map since it opened (cleared when it closes)
+        bool mapTouched = false;     // ...and a key or a button went down over it (the player's own doing, what it does then)
+        bool mapTurned = false;      // ...it opened on its local map and was switched to the world map
 
         void ToWorldMap(RE::MapMenu* a_menu)
         {
@@ -2307,13 +2981,21 @@ namespace MiniMap
             worldWanted = false;
             worldWait = 0;
             if (showing && !switching) {
+                if (!(mapSawWorld && mapTouched) && !mapTurned) {
+                    // it opened on its local map by itself (the game does so inside, and where that was looked at last): the
+                    // map's key opens the world map, always
+                    mapTurned = true;
+                    worldWanted = true;
+                    worldWait = 0;
+                    return;
+                }
                 switching = true;
                 if (mapSawWorld) {
                     // switched from the world map: ours over it, the map menu back on its world map underneath
                     ToWorldMap(a_menu);
                     OpenLocalMap(true);
                 } else {
-                    // opened on the local map (inside): ours instead of the map menu
+                    // it would not switch: ours instead of the map menu
                     if (const auto queue = RE::UIMessageQueue::GetSingleton()) {
                         queue->AddMessage(RE::MapMenu::MENU_NAME, RE::UI_MESSAGE_TYPE::kHide, nullptr);
                     }
@@ -2332,9 +3014,286 @@ namespace MiniMap
             return a_inside ? 20000.0f : 12000.0f;
         }
 
+        void TakeScreen();  // below
+
+        // the detailed log: a scope's time on the CPU, told to a_to when it ends, whichever way
+        struct Timed
+        {
+            void (*to)(float, bool);
+            bool                                  isLocal = false;
+            std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+            ~Timed()
+            {
+                if (Settings::Map().debugLog) {
+                    to(static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count()), isLocal);
+                }
+            }
+        };
+
+        // ---- the game's own destination marker (Set Destination on its world map: one, the same there and here), put and
+        // taken off as the game does it. The functions' places in the game: from Local Map Upgrade by alexsylex (MIT)
+        void SetDestination(RE::PlayerCharacter* a_player, const RE::NiPoint3& a_at)
+        {
+            static REL::Relocation<void (*)(RE::PlayerCharacter*, const RE::NiPoint3&, const RE::TESForm*)> set{ RELOCATION_ID(39458, 40535) };
+            static REL::Relocation<void (*)(RE::PlayerCharacter*, RE::TESObjectREFR*, RE::TeleportPath*, bool)> path{ RELOCATION_ID(39441, 40517) };
+            static REL::Relocation<RE::RefHandle& (*)(RE::RefHandle&, RE::BSTArray<RE::MapMenuMarker>&)> show{ RELOCATION_ID(52186, 53078) };
+            const auto cell = a_player->GetParentCell();
+            const auto world = a_player->GetWorldspace();
+            const RE::TESForm* where = cell && cell->IsInteriorCell() ? static_cast<const RE::TESForm*>(cell) : world;
+            if (!where) {
+                return;
+            }
+            set(a_player, a_at, where);
+            const auto& info = a_player->GetInfoRuntimeData();
+            const auto  marker = info.playerMapMarker.get();
+            if (!marker) {
+                logger::warn("local map: the game put no destination at {:.0f} {:.0f} {:.0f}", a_at.x, a_at.y, a_at.z);
+                return;
+            }
+            if (info.playerMarkerPath) {
+                path(a_player, marker.get(), info.playerMarkerPath, true);
+            }
+            // the map menu open underneath: on its world map too
+            const auto ui = RE::UI::GetSingleton();
+            const auto menu = ui ? ui->GetMenu<RE::MapMenu>() : nullptr;
+            if (const auto data = menu ? menu->GetRuntimeData2() : nullptr) {
+                RE::RefHandle handle{};
+                show(handle, data->mapMarkers);
+            }
+        }
+
+        void RemoveDestination(RE::PlayerCharacter* a_player)
+        {
+            static REL::Relocation<void (*)(RE::PlayerCharacter*)> remove{ RELOCATION_ID(39459, 40536) };
+            remove(a_player);
+        }
+
+        // what lies under a point of the local map: the way one looks at it cast into the game's collision (inside from where
+        // the map cuts the ceilings away), else the land, else the character's own level
+        std::optional<RE::NiPoint3> GroundAt(RE::PlayerCharacter* a_player, bool a_inside, float a_x, float a_y, float a_w, float a_h)
+        {
+            const auto&        s = Settings::Map();
+            const float        scale = a_h * 0.5f / local.range;
+            const float        sy = std::sin(local.yaw), cy = std::cos(local.yaw), st = std::sin(local.tilt), ct = std::cos(local.tilt);
+            const float        across = (a_x - a_w * 0.5f) / scale, up = (a_h * 0.5f - a_y) / scale;
+            const RE::NiPoint3 right{ cy, -sy, 0.0f }, over{ sy * st, cy * st, ct }, into{ sy * ct, cy * ct, -st };
+            const RE::NiPoint3 at = local.centre + right * across + over * up;
+            const auto         down = [&](float a_z) { return at + into * ((at.z - a_z) / std::max(st, 0.05f)); };  // where it comes to that height
+            const auto         feet = a_player->GetPosition();
+            constexpr float    kFar = 40000.0f;
+            const auto         cell = a_player->GetParentCell();
+            if (const auto world = cell ? cell->GetbhkWorld() : nullptr) {
+                const bool      cut = a_inside ? s.cut : s.cutOutside;
+                const auto      from = cut ? down(feet.z + (a_inside ? s.cutHeight : s.cutHeightOutside)) : at - into * kFar;
+                const auto      to = at + into * kFar;
+                const float     unit = RE::bhkWorld::GetWorldScale();
+                RE::bhkPickData pick;
+                pick.rayInput.from = from * unit;
+                pick.rayInput.to = to * unit;
+                pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kLOS);
+                {
+                    RE::BSReadLockGuard guard(world->worldLock);
+                    world->PickObject(pick);
+                }
+                if (pick.rayOutput.HasHit()) {
+                    return from + (to - from) * pick.rayOutput.hitFraction;
+                }
+            }
+            auto point = down(feet.z);
+            if (const auto tes = RE::TES::GetSingleton(); tes && !a_inside) {
+                for (int i = 0; i < 12; ++i) {
+                    float height = 0.0f;
+                    if (!tes->GetLandHeight(point, height)) {
+                        break;
+                    }
+                    const float to = std::lerp(point.z, height, 0.7f);
+                    if (std::abs(to - point.z) < 1.0f) {
+                        break;
+                    }
+                    point = down(to);
+                }
+            }
+            return point.GetDistance(feet) < kFar ? std::optional{ point } : std::nullopt;
+        }
+
+        // ---- going to a mark at once (the setting): asked for on the local map, gone when its menu is closed, and once there set
+        // on the ground - the world map puts the destination on its rough distant land, which lies over or under the real one
+        struct Journey
+        {
+            enum class Step
+            {
+                kNone,
+                kSure,   // the key pressed once
+                kGo,     // pressed again: when the menus are closed
+                kLanding
+            };
+            Step                                  step = Step::kNone;
+            RE::ObjectRefHandle                   to;
+            RE::NiPoint3                          at;
+            bool                                  ground = false;  // to be set on the ground
+            bool                                  away = false;    // the destination, set in another space
+            std::chrono::steady_clock::time_point since{};
+        };
+        Journey journey;
+
+        bool MayTravel(RE::PlayerCharacter* a_player)
+        {
+            return !a_player->IsInCombat() && !a_player->IsOnMount() && !a_player->IsDead();
+        }
+
+        void PlaceAt(RE::PlayerCharacter* a_player, RE::TESObjectREFR* a_by, const RE::NiPoint3& a_at)
+        {
+            // as the library's own MoveTo, but to a point by the reference (that one goes right into it)
+            using Move = void(RE::TESObjectREFR*, const RE::ObjectRefHandle&, RE::TESObjectCELL*, RE::TESWorldSpace*, const RE::NiPoint3&, const RE::NiPoint3&);
+            static REL::Relocation<Move*> move{ RELOCATION_ID(56227, 56626) };
+            move(a_player, a_by->CreateRefHandle(), a_by->GetParentCell(), a_by->GetWorldspace(), a_at, a_player->GetAngle());
+        }
+
+        void Travel(RE::PlayerCharacter* a_player)
+        {
+            using Step = Journey::Step;
+            const auto now = std::chrono::steady_clock::now();
+            if (journey.step == Step::kGo) {
+                const auto ui = RE::UI::GetSingleton();
+                if (!ui || ui->GameIsPaused() || LocalMenuOpen() || ui->IsMenuOpen(RE::MapMenu::MENU_NAME)) {
+                    return;
+                }
+                const auto to = journey.to.get();
+                if (!to || !(journey.away || HereToo(to.get(), a_player)) || !MayTravel(a_player)) {
+                    journey = {};
+                    return;
+                }
+                logger::info("teleport: to {:08X} at {:.0f} {:.0f} {:.0f}", to->GetFormID(), journey.at.x, journey.at.y, journey.at.z);
+                journey.step = journey.ground ? Step::kLanding : Step::kNone;
+                journey.since = now;
+                PlaceAt(a_player, to.get(), journey.at);
+                return;
+            }
+            if (journey.step != Step::kLanding) {
+                return;
+            }
+            const auto at = a_player->GetPosition();
+            const auto tes = RE::TES::GetSingleton();
+            const auto cell = a_player->GetParentCell();
+            float      land = 0.0f;
+            if (journey.away && cell && now - journey.since < 20s && SpaceOf(cell, a_player->GetWorldspace()) != SpaceOf(journey.to.get().get())) {
+                return;  // still where it was
+            }
+            if (now - journey.since > 20s || !cell || cell->IsInteriorCell()) {
+                journey = {};
+                return;
+            }
+            if (std::hypot(at.x - journey.at.x, at.y - journey.at.y) > 1000.0f || !tes || !cell->IsAttached() || !tes->GetLandHeight(journey.at, land)) {
+                return;  // not there yet
+            }
+            // the highest thing to stand on under the mark; the mark under the land: from over the land
+            const float top = std::clamp(journey.at.z, land, land + 3000.0f) + 150.0f;
+            float       z = land;
+            if (const auto world = cell->GetbhkWorld()) {
+                const float     unit = RE::bhkWorld::GetWorldScale();
+                const auto      from = RE::NiPoint3{ journey.at.x, journey.at.y, top }, to = RE::NiPoint3{ journey.at.x, journey.at.y, land - 50.0f };
+                RE::bhkPickData pick;
+                pick.rayInput.from = from * unit;
+                pick.rayInput.to = to * unit;
+                pick.rayInput.filterInfo.SetCollisionLayer(RE::COL_LAYER::kLOS);
+                RE::CFilter own;  // not the character themself, hanging right there
+                a_player->GetCollisionFilterInfo(own);
+                pick.rayInput.filterInfo.SetSystemGroup(own.GetSystemGroup());
+                RE::BSReadLockGuard guard(world->worldLock);
+                world->PickObject(pick);
+                if (pick.rayOutput.HasHit()) {
+                    z = std::max(z, from.z + (to.z - from.z) * pick.rayOutput.hitFraction);
+                }
+            }
+            if (const float water = a_player->GetWaterHeight(); water > z + 100.0f && water < z + 5000.0f) {
+                z = water - 90.0f;  // deep water: swimming, not on its bed
+            }
+            if (std::abs(at.z - z) > 8.0f) {
+                a_player->SetPosition(RE::NiPoint3{ journey.at.x, journey.at.y, z + 4.0f }, true);
+                if (const auto body = a_player->GetCharController()) {  // what they fell till then does not count
+                    body->fallStartHeight = std::min(z, z * RE::bhkWorld::GetWorldScale());  // (whichever units it is in: no higher than here)
+                    body->fallTime = 0.0f;
+                }
+            }
+            journey = {};
+        }
+
+        // the key on the local map: the mark under the cursor, or what the beam under it leads to
+        void AskTravel(RE::PlayerCharacter* a_player, Frame& a_f, bool a_pressed)
+        {
+            using Step = Journey::Step;
+            const auto&       s = Settings::Map();
+            const auto        now = std::chrono::steady_clock::now();
+            const std::size_t at = a_f.hover >= 0 && a_f.hoverQuest                                                            ? a_f.quests[a_f.hover].id :
+                                   a_f.hover < 0 && a_f.hoverBeam >= 0 && a_f.hoverBeam < static_cast<int>(a_f.beamQuests.size()) ? a_f.beamQuests[a_f.hoverBeam] :
+                                                                                                                                    quests.size();
+            if (!s.teleport || at >= quests.size() || (padInUse ? s.teleKeyPad : s.teleKey) == 0) {
+                return;
+            }
+            const auto& q = quests[at];
+            const auto  ref = q.ref.get();
+            if (!ref) {
+                return;
+            }
+            if (!MayTravel(a_player)) {
+                a_f.hoverTele = 3;
+                return;
+            }
+            const bool sure = journey.step == Step::kSure && journey.to == q.ref && now - journey.since < 4s;
+            a_f.hoverTele = sure ? 2 : 1;
+            if (!a_pressed) {
+                return;
+            }
+            RE::PlaySound("UIMenuOK");
+            journey = { sure ? Step::kGo : Step::kSure, q.ref, q.custom ? Grounded(ref.get()) : q.goal, false, q.space != 0, now };
+            if (!sure) {
+                a_f.hoverTele = 2;
+                return;
+            }
+            if (!q.door && ref->Is(RE::FormType::ActorCharacter)) {
+                const float turn = ref->GetAngleZ();  // someone: before them, not in them
+                journey.at.x += std::sin(turn) * 90.0f;
+                journey.at.y += std::cos(turn) * 90.0f;
+            }
+            const auto cell = q.space ? ref->GetParentCell() : a_player->GetParentCell();
+            journey.ground = q.custom && (q.space ? !cell || !cell->IsInteriorCell() : cell && !cell->IsInteriorCell());
+            const auto queue = RE::UIMessageQueue::GetSingleton();
+            queue->AddMessage(kLocalMenu, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+            queue->AddMessage(RE::MapMenu::MENU_NAME, RE::UI_MESSAGE_TYPE::kHide, nullptr);
+        }
+
+        // the destination's key on the local map: put at a point of the screen; on the one already there: taken off
+        void Mark(RE::PlayerCharacter* a_player, bool a_inside, float a_x, float a_y, float a_w, float a_h)
+        {
+            const auto marker = a_player->GetInfoRuntimeData().playerMapMarker.get();
+            const bool here = marker && !marker->IsDisabled() && (HereToo(marker.get(), a_player) || SameGround(marker.get(), a_player));
+            bool       off = false;
+            if (here) {
+                const Ortho o{ local.centre, local.yaw, local.tilt, local.range, a_w, a_h };
+                const auto [mx, my] = o.ToScreen(Grounded(marker.get()));
+                off = std::hypot(mx - a_x, my - a_y) < 13.0f * a_h / 1080.0f * std::max(Settings::Map().iconSize, 1.0f);
+            }
+            if (off) {
+                RemoveDestination(a_player);
+            } else if (const auto at = GroundAt(a_player, a_inside, a_x, a_y, a_w, a_h)) {
+                SetDestination(a_player, *at);
+                if (auto& on = Settings::Map().show[static_cast<std::size_t>(Kind::kDestination)]; !on) {
+                    on = true;  // just put there: seen
+                    Settings::Save();
+                }
+            } else {
+                return;
+            }
+            GatherQuests(a_player);
+            UpdatePath(a_player, 0.0f, true);
+            RE::PlaySound(off ? "UIMenuCancel" : "UIMenuOK");
+        }
+
         // main thread, every frame of our local map menu
         void UpdateLocal()
         {
+            TakeScreen();
+            const Timed timed{ &MapMesh::NoteFrame, true };
             const auto& s = Settings::Map();
             const auto  player = RE::PlayerCharacter::GetSingleton();
             const float w = screenW, h = screenH;
@@ -2352,12 +3311,22 @@ namespace MiniMap
             const auto [cx, cy] = Cursor(w, h);
             const auto now = std::chrono::steady_clock::now();
             if (!local.open) {
-                // opened: on the character, as wide as the minimap shows twice
+                // opened: on the character, as wide as the minimap shows twice (or as it was left)
                 local.open = true;
                 local.centre = player->GetPosition();
+                local.inside = inside;
                 local.range = std::clamp(MinimapRange(inside, false) * 2.0f, 600.0f, LocalMaxRange(inside));
                 local.yaw = 0.0f;
                 local.tilt = s.minimapTilt * kDeg;
+                if (s.rememberView) {  // as it was left
+                    if (const float range = inside ? s.localRangeInside : s.localRange; range > 0.0f) {
+                        local.range = std::clamp(range, 300.0f, LocalMaxRange(inside));
+                    }
+                    local.yaw = s.localYaw;
+                    local.tilt = s.localTilt > 0.0f ? s.localTilt : local.tilt;
+                }
+                markAsked = favAsked = teleAsked = false;
+                journey = {};
                 turnHeld = viewReset = false;
                 local.spinYaw = local.spinTilt = 0.0f;
                 local.wasTurning = false;
@@ -2369,6 +3338,9 @@ namespace MiniMap
                 rawX = rawY = 0.0f;
                 panKeys = {};
                 leftStick = rightStick = {};
+                padNav = 0;
+                padRing = ringOnIcon = false;  // the legend first
+                ringX = ringY = -1.0f;
                 markerRange = inside ? std::max(MinimapReach(true) * 4.0f, 6000.0f) : kLocalReach;
                 GatherStatics(player);
                 GatherQuests(player);
@@ -2377,9 +3349,7 @@ namespace MiniMap
             }
             const float dt = std::clamp(std::chrono::duration<float>(now - local.last).count(), 0.0f, 0.1f);
             local.last = now;
-            if (player) {
-                TakePaths(player->GetPosition());  // the ones asked for on opening, once found
-            }
+            TakePaths();  // the ones asked for on opening, once found
             float x0, y0, x1, y1;
             LocalRect(w, h, x0, y0, x1, y1);
             if (viewReset) {
@@ -2417,38 +3387,70 @@ namespace MiniMap
             const float rx = std::cos(local.yaw), ry = -std::sin(local.yaw), fx = std::sin(local.yaw), fy = std::cos(local.yaw);
             // a click on the legend shows / hides that kind of icon (and the press drags nothing)
             const auto legend = LegendOf(x1, y0, h / 1080.0f);
+            const auto press = [&](float a_x, float a_y) {
+                auto& set = Settings::Map();
+                if (legend.Fold(a_x, a_y)) {
+                    set.legendOpen = !set.legendOpen;
+                } else if (const int i = legend.At(a_x, a_y); i >= 0) {
+                    const auto& r = legend.rows[i];
+                    if (r.kind >= 0) {
+                        set.show[r.kind] = !set.show[r.kind];
+                    } else if (legend.OnSwitch(a_x)) {
+                        SwitchGroup(r.group);
+                    } else {
+                        set.legendGroup = set.legendGroup == r.group ? -1 : r.group;  // one unfolded at a time: it always fits
+                    }
+                } else if (const int b = legend.Button(a_x, a_y); b >= 0) {
+                    set.show.fill(b == 0);
+                } else {
+                    return;
+                }
+                Settings::Save();
+                RE::PlaySound("UIMenuFocus");
+            };
             if (mouseClicked && legend.In(cx, cy)) {
                 legendHeld = true;
-                if (legend.Fold(cx, cy)) {
-                    Settings::Map().legendOpen = !Settings::Map().legendOpen;
-                    Settings::Save();
-                    RE::PlaySound("UIMenuFocus");
-                }
-                if (const int i = legend.At(cx, cy); i >= 0) {
-                    auto& show = Settings::Map().show[i];
-                    show = !show;
-                    Settings::Save();
-                    RE::PlaySound("UIMenuFocus");
-                }
-                if (const int b = legend.Button(cx, cy); b >= 0) {
-                    Settings::Map().show.fill(b == 0);
-                    Settings::Save();
-                    RE::PlaySound("UIMenuFocus");
-                }
+                press(cx, cy);
             }
             mouseClicked = false;
             legendHeld = legendHeld && mouseHeld;
             {
                 // the gamepad: the d-pad walks the legend, A presses what is picked; the game's cursor away meanwhile
                 ShowGameCursor(!padInUse);
-                const int nav = padNav.exchange(0);
-                const int last = legend.open ? static_cast<int>(Icons::kCount) + 1 : 0;
+                int       nav = padNav.exchange(0);
+                const int last = legend.open ? legend.Picks() + 1 : 0;
                 legendPick = std::clamp(legendPick, 0, last);
+                // a group's title and the buttons' row have two places to be: the name and its switch, the two buttons
+                const auto picked = [&](const Legend& a_l) { return legendPick >= 1 && legendPick <= a_l.Picks() ? a_l.Pick(legendPick - 1) : -1; };
+                const auto twofold = [&] {
+                    const int i = picked(legend);
+                    return legend.open && (legendPick == last || (i >= 0 && legend.rows[i].kind < 0));
+                };
+                if (padRing) {
+                    if (nav & 8) {
+                        padRing = ringOnIcon = false;  // back to the legend, where it was left
+                        RE::PlaySound("UIMenuFocus");
+                    } else if (nav & 16) {
+                        press(ringX, ringY);  // the ring over the legend presses there as the mouse does
+                    }
+                    nav = 0;
+                } else if ((nav & 4) && !(twofold() && legendCol == 1)) {
+                    // left of the legend is the map (of a row with two places: from its left one)
+                    padRing = true;
+                    if (ringX < 0.0f) {
+                        ringX = (x0 + x1) * 0.5f;
+                        ringY = (y0 + y1) * 0.5f;
+                    }
+                    RE::PlaySound("UIMenuFocus");
+                    nav = 0;
+                }
                 if (nav & 1) {
                     legendPick = std::max(legendPick - 1, 0);
+                    legendCol = 0;
                 }
                 if (nav & 2) {
                     legendPick = std::min(legendPick + 1, last);
+                    legendCol = 0;
                 }
                 if (nav & 4) {
                     legendCol = 0;
@@ -2462,9 +3464,23 @@ namespace MiniMap
                 if (nav & 16) {
                     if (legendPick == 0) {
                         Settings::Map().legendOpen = !Settings::Map().legendOpen;
-                    } else if (legendPick <= static_cast<int>(Icons::kCount)) {
-                        auto& show = Settings::Map().show[legendPick - 1];
-                        show = !show;
+                    } else if (const int i = picked(legend); i >= 0) {
+                        auto&       set = Settings::Map();
+                        const auto& r = legend.rows[i];
+                        if (r.kind >= 0) {
+                            set.show[r.kind] = !set.show[r.kind];
+                        } else if (legendCol == 1) {
+                            SwitchGroup(r.group);
+                        } else {
+                            // folded or unfolded: the rows are others now, the title picked stays so
+                            set.legendGroup = set.legendGroup == r.group ? -1 : r.group;
+                            const auto after = LegendOf(x1, y0, h / 1080.0f);
+                            for (int n = 0; n < after.Picks(); ++n) {
+                                if (const auto& other = after.rows[after.Pick(n)]; other.kind < 0 && other.group == r.group) {
+                                    legendPick = n + 1;
+                                }
+                            }
+                        }
                     } else {
                         Settings::Map().show.fill(legendCol == 0);
                     }
@@ -2478,9 +3494,10 @@ namespace MiniMap
                     panel.FoldBox(fx0, fy0, fx1, fy1);
                     padPointX = (fx0 + fx1) * 0.5f;
                     padPointY = (fy0 + fy1) * 0.5f;
-                } else if (legendPick <= static_cast<int>(Icons::kCount)) {
-                    padPointX = (panel.x0 + panel.x1) * 0.5f;
-                    padPointY = panel.top + panel.row * (static_cast<float>(legendPick - 1) + 0.5f);
+                } else if (const int i = picked(panel); i >= 0) {
+                    const auto& r = panel.rows[i];
+                    padPointX = r.kind < 0 && legendCol == 1 ? panel.x1 - panel.row * 0.8f : (panel.x0 + panel.x1) * 0.5f;
+                    padPointY = r.y + panel.row * 0.5f;
                 } else {
                     float bx0, bx1;
                     panel.ButtonBox(legendCol, bx0, bx1);
@@ -2488,18 +3505,21 @@ namespace MiniMap
                     padPointY = panel.buttons + panel.row * 0.5f;
                 }
             }
-            // the wheel zooms (up: in) towards the cursor: the point under it stays where it is
-            if (wheel != 0) {
+            // zoomed towards a point of the screen (the cursor, the ring): what is under it stays where it is
+            const auto zoomAt = [&](float a_factor, float a_x, float a_y) {
                 local.centring = false;  // zoomed: the map is the player's again
                 const float before = (y1 - y0) * 0.5f / local.range;
-                local.range = std::clamp(local.range * std::pow(0.85f, static_cast<float>(wheel)), 300.0f, LocalMaxRange(inside));
+                local.range = std::clamp(local.range * a_factor, 300.0f, LocalMaxRange(inside));
                 const float after = (y1 - y0) * 0.5f / local.range;
-                if (cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1) {
-                    const float ox = cx - (x0 + x1) * 0.5f, oy = cy - (y0 + y1) * 0.5f;
+                if (a_x >= x0 && a_x <= x1 && a_y >= y0 && a_y <= y1) {
+                    const float ox = a_x - (x0 + x1) * 0.5f, oy = a_y - (y0 + y1) * 0.5f;
                     const float across = ox / before - ox / after, along = -(oy / before - oy / after) / st;
                     local.centre.x += rx * across + fx * along;
                     local.centre.y += ry * across + fy * along;
                 }
+            };
+            if (wheel != 0) {  // up: in
+                zoomAt(std::pow(0.85f, static_cast<float>(wheel)), cx, cy);
                 wheel = 0;
             }
             const float scale = (y1 - y0) * 0.5f / local.range;
@@ -2570,10 +3590,31 @@ namespace MiniMap
             dx += (panKeys[1] ? keyStep : 0.0f) - (panKeys[3] ? keyStep : 0.0f);
             dy += (panKeys[0] ? keyStep : 0.0f) - (panKeys[2] ? keyStep : 0.0f);
             // the gamepad: the left stick moves it, the triggers zoom (RT in, LT out)
-            dx -= stick(leftStick.first) * keyStep * 1.2f;
-            dy += stick(leftStick.second) * keyStep * 1.2f;
+            const bool ring = padInUse && padRing;
+            if (ring) {
+                // ...or flies the ring: gently pushed slowly, slower over an icon; at the screen's edge the map moves instead
+                const float push = std::min(std::hypot(leftStick.first, leftStick.second), 1.0f);
+                if (push > 0.15f) {
+                    const float k = (push - 0.15f) / 0.85f;
+                    const float step = (y1 - y0) * 0.85f * dt * (0.15f + 0.85f * k) * k * (ringOnIcon ? 0.5f : 1.0f) / push;
+                    const float tx = ringX + leftStick.first * step, ty = ringY - leftStick.second * step;
+                    const float edge = kRingRadius * h / 1080.0f;
+                    ringX = std::clamp(tx, x0 + edge, x1 - edge);
+                    ringY = std::clamp(ty, y0 + edge, y1 - edge);
+                    dx -= tx - ringX;
+                    dy -= ty - ringY;
+                }
+            } else {
+                dx -= stick(leftStick.first) * keyStep * 1.2f;
+                dy += stick(leftStick.second) * keyStep * 1.2f;
+            }
             if (const float zoom = (Held(kPadRT) ? 1.0f : 0.0f) - (Held(kPadLT) ? 1.0f : 0.0f); zoom != 0.0f) {
-                local.range = std::clamp(local.range * std::pow(0.85f, zoom * 8.0f * dt), 300.0f, LocalMaxRange(inside));
+                const float factor = std::pow(0.85f, zoom * 8.0f * dt);
+                if (ring) {
+                    zoomAt(factor, ringX, ringY);
+                } else {
+                    local.range = std::clamp(local.range * factor, 300.0f, LocalMaxRange(inside));
+                }
             }
             if (dx != 0.0f || dy != 0.0f) {
                 local.centring = false;  // moved: the map is the player's again
@@ -2588,26 +3629,65 @@ namespace MiniMap
                 local.centre.x = std::clamp(local.centre.x, p.x - reach, p.x + reach);
                 local.centre.y = std::clamp(local.centre.y, p.y - reach, p.y + reach);
             }
+            if (std::exchange(markAsked, false)) {
+                if (padInUse && !padRing) {
+                    // the gamepad on the legend: the ring first, to say where
+                    padRing = true;
+                    if (ringX < 0.0f) {
+                        ringX = (x0 + x1) * 0.5f;
+                        ringY = (y0 + y1) * 0.5f;
+                    }
+                } else if (const float mx = ring ? ringX : cx, my = ring ? ringY : cy; !legend.In(mx, my)) {
+                    Mark(player, inside, mx - x0, my - y0, x1 - x0, y1 - y0);
+                }
+            }
             rawX = rawY = 0.0f;
             local.lastX = cx;
             local.lastY = cy;
             const auto world = TakeWorld(player, true);
             auto       next = BuildLocal(player, world, w, h);
             if (padInUse) {
-                next.cursorX = padPointX;
-                next.cursorY = padPointY;
+                next.cursorX = ring ? ringX : padPointX;
+                next.cursorY = ring ? ringY : padPointY;
                 next.padCursor = true;
+                next.padRing = ring;
+            }
+            if (ring) {
+                if (!legend.In(ringX, ringY)) {
+                    Hover(next, ringX, ringY, h / 1080.0f);
+                }
+                ringOnIcon = next.hover >= 0;
+                const float aim = ringOnIcon || next.hoverBeam >= 0 ? 1.0f : 0.0f;
+                ringOn += (aim - ringOn) * (1.0f - std::exp(-dt / 0.05f));
+                next.ringOn = ringOn;
             }
             if (!padInUse && cx >= next.mx0 && cx <= next.mx1 && cy >= next.my0 && cy <= next.my1 && !mouseHeld && !legend.In(cx, cy)) {
                 Hover(next, cx, cy, h / 1080.0f);
             }
+            AskTravel(player, next, std::exchange(teleAsked, false));
+            // the favourites' key: the thing under the cursor in or out of them
+            if (const bool asked = std::exchange(favAsked, false); next.hover >= 0 && !next.hoverQuest) {
+                const auto& icon = next.icons[next.hover];
+                const bool  bound = padInUse ? s.favKeyPad != 0 : s.favKey != 0;
+                if (icon.what) {
+                    const bool in = Favourites::Has(icon.what);
+                    next.hoverFav = !bound || s.favMode == 0 ? 0 : in ? 2 : 1;
+                    if (asked && s.favMode != 0) {
+                        Favourites::Set({ icon.what }, !in);
+                        RE::PlaySound(in ? "UIMenuCancel" : "UIMenuOK");
+                    }
+                } else if (bound && s.favMode != 0 && icon.count > 1 && (Icons::Item(icon.kind) || Icons::Nature(icon.kind)) && icon.kind != Kind::kFishing && icon.kind != Kind::kGather) {
+                    next.hoverFav = 3;
+                }
+            }
             std::scoped_lock lock(frameLock);
-            localFrame = std::move(next);
+            localFrame = std::make_shared<const Frame>(std::move(next));
         }
 
         // main thread, once a frame after the camera is final (the HUD advances after the camera update)
         void Update()
         {
+            TakeScreen();
             const auto start = std::chrono::steady_clock::now();
             // the detailed log / the performance panel: what the whole update took, whichever way it ends
             struct Noted
@@ -2615,7 +3695,7 @@ namespace MiniMap
                 std::chrono::steady_clock::time_point from;
                 ~Noted()
                 {
-                    if (Settings::Map().debugLog) {
+                    if (Settings::Map().debugLog && !LocalMenuOpen()) {  // the local map up: its own update is noted
                         MapMesh::NoteFrame(static_cast<float>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count()));
                     }
                 }
@@ -2629,14 +3709,22 @@ namespace MiniMap
             const float w = screenW, h = screenH;
             // the fog of war: what is round the character seen (kept whether the map shows or not)
             if (player && player->Get3D()) {
+                const MapMesh::TaskTimer timed{ MapMesh::Task::kFog };
                 Fog::Update(player, std::clamp(RE::GetSecondsSinceLastFrame(), 0.0f, 0.1f));
+                if (s.trail) {
+                    Trail::Update(player, StaticsScan::SpaceNow(player));
+                }
             }
             if (local.open && !LocalMenuOpen()) {
                 CloseLocal();  // the map menu is closed
             }
+            if (player && player->Get3D() && player->GetParentCell()) {
+                Travel(player);
+            }
             // the map off: nothing is done, the geometry unloads
             if (!s.enabled || !player || !player->Get3D() || !player->GetParentCell()) {
                 ClearFrame();
+                scan.Stop();
                 statics.clear();
                 quests.clear();
                 seen.clear();
@@ -2661,7 +3749,8 @@ namespace MiniMap
             // shown / hidden by its key: a fade; hidden through, nothing is done but the geometry for the local map
             const bool allowed = Allowed();  // the item the map needs carried (or none needed)
             const bool where = s.showWhere == 0 || (s.showWhere == 1) == inside;  // shown everywhere, or only inside / outside
-            const bool want = allowed && where && (s.toggleHold ? holdShown : s.visible);  // held to show, or switched
+            const bool fight = s.hideInCombat && player->IsInCombat();
+            const bool want = allowed && where && !fight && (s.toggleHold ? holdShown : s.visible);  // held to show, or switched
             shown = std::clamp(shown + (want ? dt : -dt) / kShowFade, 0.0f, 1.0f);
             if (shown <= 0.0f) {
                 ClearFrame();
@@ -2671,15 +3760,29 @@ namespace MiniMap
             markerRange = reach;
             sinceStatics += dt;
             iconClock += dt;
-            if (sinceStatics >= kStaticEvery) {
-                sinceStatics = 0.0f;
-                GatherStatics(player);
-                GatherQuests(player);
+            sinceQuests += dt;
+            {
+                const MapMesh::TaskTimer timed{ MapMesh::Task::kIcons };
+                if (!scan.active && sinceStatics >= kStaticEvery) {
+                    sinceStatics = 0.0f;
+                    scan.Start(player);
+                }
+                scan.Step(player, kScanMs);
             }
             MapMesh::Update(player, dt, harvest);
-            UpdatePath(player, dt, false);
-            const auto world = TakeWorld(player, false);
-            auto       next = BuildMinimap(world, w, h);
+            // the quests and the ways to them, never both in one frame
+            if (sinceQuests >= kStaticEvery) {
+                sinceQuests = 0.0f;
+                sincePath += dt;
+                const MapMesh::TaskTimer timed{ MapMesh::Task::kQuests };
+                GatherQuests(player);
+            } else {
+                const MapMesh::TaskTimer timed{ MapMesh::Task::kPaths };
+                UpdatePath(player, dt, false);
+            }
+            const MapMesh::TaskTimer layOut{ MapMesh::Task::kLayOut };
+            const auto               world = TakeWorld(player, false);
+            auto                     next = BuildMinimap(world, w, h);
             if (s.zoneName) {
                 next.title = PlaceName(player);  // the place's name under it (the setting)
             }
@@ -2689,140 +3792,163 @@ namespace MiniMap
             next.alpha = shown * shown * (3.0f - 2.0f * shown) * back * s.minimapOpacity;  // the fade, times the opacity set
             {
                 std::scoped_lock lock(frameLock);
-                frame = std::move(next);
+                frame = std::make_shared<const Frame>(std::move(next));
             }
         }
 
-        // ---- drawing (render thread; the local map's own: the main thread, inside the map menu's drawing)
+        // ---- drawing (inside the HUD's own drawing; the local map inside its menu's)
+
+        // a text's size, measured at kTextBase px high (at any other it is that many times larger)
+        constexpr float kTextBase = 32.0f;
+
+        Canvas::V2 TextSize(const char* a_text)
+        {
+            return { Fonts::Width(a_text, kTextBase), kTextBase };
+        }
 
         // a colour with its alpha scaled (the minimap fading in or out)
-        ImGui::ImU32 Faded(ImGui::ImU32 a_col, float a_alpha)
+        Canvas::Color Faded(Canvas::Color a_col, float a_alpha)
         {
-            const auto a = static_cast<ImGui::ImU32>(static_cast<float>(a_col >> 24) * std::clamp(a_alpha, 0.0f, 1.0f) + 0.5f);
+            const auto a = static_cast<Canvas::Color>(static_cast<float>(a_col >> 24) * std::clamp(a_alpha, 0.0f, 1.0f) + 0.5f);
             return (a_col & 0x00FFFFFFu) | (a << 24);
         }
 
         // a colour tinted (each channel times a_rgb), its alpha kept
-        ImGui::ImU32 Tinted(ImGui::ImU32 a_col, const float* a_rgb)
+        Canvas::Color Tinted(Canvas::Color a_col, const float* a_rgb)
         {
             const auto ch = [&](int a_shift, float a_k) {
-                return static_cast<ImGui::ImU32>(std::clamp(static_cast<float>((a_col >> a_shift) & 0xFF) * a_k, 0.0f, 255.0f) + 0.5f) << a_shift;
+                return static_cast<Canvas::Color>(std::clamp(static_cast<float>((a_col >> a_shift) & 0xFF) * a_k, 0.0f, 255.0f) + 0.5f) << a_shift;
             };
             return (a_col & 0xFF000000u) | ch(0, a_rgb[0]) | ch(8, a_rgb[1]) | ch(16, a_rgb[2]);
         }
 
         // a colour of 0..1 channels, lightened towards white by a_white
-        ImGui::ImU32 Mixed(const float* a_rgb, float a_white, int a_alpha)
+        Canvas::Color Mixed(const float* a_rgb, float a_white, int a_alpha)
         {
             const auto ch = [&](float a_v) { return static_cast<int>(std::clamp(a_v + (1.0f - a_v) * a_white, 0.0f, 1.0f) * 255.0f + 0.5f); };
             return Rgb(ch(a_rgb[0]), ch(a_rgb[1]), ch(a_rgb[2]), a_alpha);
         }
 
-        float Seconds()  // the beam's running light
-        {
-            static const auto start = std::chrono::steady_clock::now();
-            return std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
-        }
-
-        // the vanilla style's frame, as round the game's local map: a light silver line outside, a thin dim one inside,
+        // the drawn frame, as round the game's local map: a light silver line outside, a thin dim one inside,
         // dark between them
-        void DrawVanillaFrame(ImGui::ImDrawList* a_dl, float a_x0, float a_y0, float a_x1, float a_y1, float a_corner, bool a_round, float a_k, float a_alpha)
+        void DrawFrame(Canvas& a_c, float a_x0, float a_y0, float a_x1, float a_y1, float a_corner, bool a_round, float a_k, float a_alpha)
         {
-            using V2 = ImGui::ImVec2;
-            namespace D = ImGui::ImDrawListManager;
+            using V2 = Canvas::V2;
             const float* tint = Settings::Map().look.frameColor;
             const auto   kLight = Faded(Tinted(Rgb(214, 212, 204), tint), a_alpha), kDim = Faded(Tinted(Rgb(140, 138, 130), tint), a_alpha), kDark = Faded(Rgb(18, 17, 15, 225), a_alpha);
             const float    out = 4.0f * a_k;  // the outer line past the map's edge
             const V2       centre{ (a_x0 + a_x1) * 0.5f, (a_y0 + a_y1) * 0.5f };
             const float    rim = (a_x1 - a_x0) * 0.5f;
             if (a_round) {
-                D::AddCircle(a_dl, centre, rim + out * 0.5f, kDark, 96, out);
-                D::AddCircle(a_dl, centre, rim + out, kLight, 96, 2.0f * a_k);
-                D::AddCircle(a_dl, centre, rim, kDim, 96, 1.0f * a_k);
+                a_c.Ring(centre, rim + out * 0.5f, kDark, out);
+                a_c.Ring(centre, rim + out, kLight, 2.0f * a_k);
+                a_c.Ring(centre, rim, kDim, 1.0f * a_k);
             } else {
-                D::AddRect(a_dl, V2{ a_x0 - out * 0.5f, a_y0 - out * 0.5f }, V2{ a_x1 + out * 0.5f, a_y1 + out * 0.5f }, kDark, a_corner + out * 0.5f, 0, out);
-                D::AddRect(a_dl, V2{ a_x0 - out, a_y0 - out }, V2{ a_x1 + out, a_y1 + out }, kLight, a_corner > 0.0f ? a_corner + out : 0.0f, 0, 2.0f * a_k);
-                D::AddRect(a_dl, V2{ a_x0, a_y0 }, V2{ a_x1, a_y1 }, kDim, a_corner, 0, 1.0f * a_k);
+                a_c.RoundOutline(V2{ a_x0 - out * 0.5f, a_y0 - out * 0.5f }, V2{ a_x1 + out * 0.5f, a_y1 + out * 0.5f }, kDark, a_corner + out * 0.5f, out);
+                a_c.RoundOutline(V2{ a_x0 - out, a_y0 - out }, V2{ a_x1 + out, a_y1 + out }, kLight, a_corner > 0.0f ? a_corner + out : 0.0f, 2.0f * a_k);
+                a_c.RoundOutline(V2{ a_x0, a_y0 }, V2{ a_x1, a_y1 }, kDim, a_corner, 1.0f * a_k);
             }
         }
 
-        // the beam: along its way from the character to the quest target, a soft glow with a bright core and a light
-        // running along it
-        void DrawBeam(Canvas& a_c, const std::vector<P2>& a_pts, float a_k, float a_alpha, const float* a_colour, float a_wider = 1.0f)
+        // the beam: along its way from the character to the quest target, one smooth band of light, bright in its middle and
+        // fading to its edges, out of the character and into the target's icon
+        void DrawBeam(Canvas& a_c, const std::vector<P2>& a_pts, float a_k, float a_alpha, const float* a_colour, std::pair<bool, bool> a_ends = { true, true }, float a_wider = 1.0f)
         {
             const auto& look = Settings::Map().look;
             a_alpha *= look.beamOpacity;
-            if (a_alpha <= 0.0f) {
+            if (a_alpha <= 0.0f || a_pts.size() < 2) {
                 return;
             }
             const float wide = look.beamWidth * a_wider;
-            const auto& pts = a_pts;
-            // its length along the way, and where it starts (past the character's badge) and ends (short of the
-            // target's icon)
-            std::vector<float> at{ 0.0f };
-            for (std::size_t i = 1; i < pts.size(); ++i) {
-                const float dx = pts[i].first - pts[i - 1].first, dy = pts[i].second - pts[i - 1].second;
-                at.push_back(at.back() + std::sqrt(dx * dx + dy * dy));
+            // points at even steps along it, each then drawn to the middle of those about it: every corner a bend
+            const float               step = 4.0f * a_k;
+            static std::vector<Canvas::V2>    line, eased;
+            static std::vector<Canvas::Color> dark, glow, core;
+            line.clear();
+            line.push_back({ a_pts[0].first, a_pts[0].second });
+            float left = step;
+            for (std::size_t i = 1; i < a_pts.size() && line.size() < 4000; ++i) {
+                const float dx = a_pts[i].first - a_pts[i - 1].first, dy = a_pts[i].second - a_pts[i - 1].second, len = std::sqrt(dx * dx + dy * dy);
+                for (; left <= len && line.size() < 4000; left += step) {
+                    line.push_back({ a_pts[i - 1].first + dx * left / len, a_pts[i - 1].second + dy * left / len });
+                }
+                left -= len;
             }
-            const float from = 15.0f * a_k * Settings::Map().iconSize;
-            const float to = at.back() - 9.0f * a_k * Settings::Map().iconSize;
+            if (left < step * 0.99f && line.size() < 4000) {
+                line.push_back({ a_pts.back().first, a_pts.back().second });
+            }
+            const auto n = line.size();
+            for (int pass = 0; pass < 2; ++pass) {
+                eased = line;
+                for (std::size_t i = 1; i + 1 < n; ++i) {
+                    const auto reach = std::min({ i, n - 1 - i, std::size_t{ 3 } });
+                    float      x = 0.0f, y = 0.0f;
+                    for (std::size_t j = i - reach; j <= i + reach; ++j) {
+                        x += line[j].x, y += line[j].y;
+                    }
+                    eased[i] = { x / static_cast<float>(reach * 2 + 1), y / static_cast<float>(reach * 2 + 1) };
+                }
+                line.swap(eased);
+            }
+            const float icon = Settings::Map().iconSize * a_k, whole = static_cast<float>(n - 1) * step;
+            const float from = a_ends.first ? 13.0f * icon : 0.0f, to = whole - (a_ends.second ? 7.0f * icon : 0.0f), soft = std::max(18.0f * a_k, 1.0f);
             if (to - from < 6.0f * a_k) {
                 return;
             }
-            const auto point = [&](float a_d) {
-                std::size_t i = 1;
-                while (i + 1 < pts.size() && at[i] < a_d) {
-                    ++i;
-                }
-                const float t = at[i] > at[i - 1] ? std::clamp((a_d - at[i - 1]) / (at[i] - at[i - 1]), 0.0f, 1.0f) : 0.0f;
-                return Canvas::V2{ pts[i - 1].first + (pts[i].first - pts[i - 1].first) * t, pts[i - 1].second + (pts[i].second - pts[i - 1].second) * t };
-            };
-            // the legs between from and to, joints rounded
-            std::vector<Canvas::V2> legs{ point(from) };
-            for (std::size_t i = 1; i + 1 < pts.size(); ++i) {
-                if (at[i] > from && at[i] < to) {
-                    legs.push_back({ pts[i].first, pts[i].second });
-                }
+            dark.resize(n), glow.resize(n), core.resize(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                const float d = static_cast<float>(i) * step;
+                const auto  ease = [](float a_t) { a_t = std::clamp(a_t, 0.0f, 1.0f); return a_t * a_t * (3.0f - 2.0f * a_t); };
+                const float a = a_alpha * ease((d - from) / soft) * ease((to - d) / soft);
+                dark[i] = Rgb(8, 7, 5, static_cast<int>(70.0f * a));
+                glow[i] = Faded(Mixed(a_colour, 0.0f, 95), a);
+                core[i] = Faded(Mixed(a_colour, 0.35f, 225), a);
             }
-            legs.push_back(point(to));
-            const auto glow = Faded(Mixed(a_colour, 0.0f, 60), a_alpha), core = Faded(Mixed(a_colour, 0.45f, 215), a_alpha);
-            for (std::size_t i = 1; i < legs.size(); ++i) {
-                a_c.Line(legs[i - 1], legs[i], glow, 8.0f * a_k * wide);
-            }
-            for (std::size_t i = 1; i + 1 < legs.size(); ++i) {
-                a_c.Disc(legs[i], 4.0f * a_k * wide, glow);
-            }
-            for (std::size_t i = 1; i < legs.size(); ++i) {
-                a_c.Line(legs[i - 1], legs[i], core, 2.2f * a_k * wide);
-            }
-            for (std::size_t i = 1; i + 1 < legs.size(); ++i) {
-                a_c.Disc(legs[i], 1.1f * a_k * wide, core);
-            }
-            if (!look.beamLights) {
-                return;
-            }
-            const float step = 24.0f * a_k;
-            for (float d = from + std::fmod(Seconds() * 55.0f * a_k, step); d < to; d += step) {
-                // brightest in the middle of the beam, fading at its ends
-                const float t = std::min(d - from, to - d) / (12.0f * a_k);
-                a_c.Disc(point(d), 2.3f * a_k * wide, Faded(Mixed(a_colour, 0.8f, 235), a_alpha * std::clamp(t, 0.0f, 1.0f)));
-            }
+            a_c.Ribbon(line, dark, 15.0f * a_k * wide, true);  // a shade under it: read on snow as in the dark
+            a_c.Ribbon(line, glow, 12.0f * a_k * wide, true);
+            a_c.Ribbon(line, core, 4.2f * a_k * wide, true);
         }
 
         // the icons, the quest targets, the beam and the character over a picture
+        // a favourite's ring: its colour on a dark one, the ground inside dimmed so the icon reads
+        void FavRing(Canvas& a_c, float a_x, float a_y, float a_size, float a_alpha)
+        {
+            const auto& c = Settings::Map().look.favColor;
+            const float r = a_size * 0.57f, w = std::max(a_size * 0.075f, 1.3f);
+            a_c.Disc({ a_x, a_y }, r, Rgb(14, 13, 11, static_cast<int>(150.0f * a_alpha)));
+            a_c.Ring({ a_x, a_y }, r, Rgb(14, 13, 11, static_cast<int>(220.0f * a_alpha)), w + std::max(a_size * 0.07f, 1.5f));
+            a_c.Ring({ a_x, a_y }, r, Rgb(static_cast<int>(c[0] * 255.0f), static_cast<int>(c[1] * 255.0f), static_cast<int>(c[2] * 255.0f), static_cast<int>(255.0f * a_alpha)), w);
+        }
+
         void DrawMarkers(Canvas& a_c, const Frame& a_f, float a_k)
         {
             const auto& s = Settings::Map();
             const float a = a_f.alpha;
+            if (!a_f.trail.empty()) {
+                const auto& c = s.look.trailColor;
+                const float r = std::max(2.1f * a_k, 1.2f);
+                for (const auto& [x, y, on] : a_f.trail) {
+                    a_c.Disc({ x, y }, r + std::max(0.9f * a_k, 0.8f), Rgb(12, 11, 9, static_cast<int>(150.0f * on * a)));
+                    a_c.Disc({ x, y }, r, Rgb(static_cast<int>(c[0] * 255.0f), static_cast<int>(c[1] * 255.0f), static_cast<int>(c[2] * 255.0f), static_cast<int>(255.0f * on * a)));
+                }
+            }
             for (std::size_t b = 0; b < a_f.beams.size(); ++b) {
                 const float* colour = b < a_f.beamColours.size() ? a_f.beamColours[b].data() : s.look.beamColor;
-                DrawBeam(a_c, a_f.beams[b], a_k, a, colour, static_cast<int>(b) == a_f.hoverBeam ? 1.5f : 1.0f);
+                DrawBeam(a_c, a_f.beams[b], a_k, a, colour, a_f.beamEnds[b], a_f.hoverBeam >= 0 && a_f.beamQuests[b] == a_f.beamQuests[a_f.hoverBeam] ? 1.5f : 1.0f);
             }
             const float size = 16.0f * a_k * s.iconSize;
             const float icons = a * s.look.iconOpacity;  // the icons as opaque as set (the character's and the one under the cursor in full)
-            for (const auto& i : a_f.icons) {
-                const float grown = i.count > 1 ? std::min(1.0f + 0.18f * std::log2(static_cast<float>(i.count)), 1.6f) : 1.0f;  // a group: bigger the more
-                Icons::Draw(a_c, i.kind, i.x, i.y, size * grown, i.alpha * icons, i.shade);
+            for (const bool fav : { false, true }) {  // the favourites over the rest: a little larger, a ring round them
+                for (const auto& i : a_f.icons) {
+                    if (i.fav != fav) {
+                        continue;
+                    }
+                    const float grown = (i.count > 1 ? std::min(1.0f + 0.18f * std::log2(static_cast<float>(i.count)), 1.6f) : 1.0f) * (fav ? 1.12f : 1.0f);  // a group: bigger the more
+                    if (fav) {
+                        FavRing(a_c, i.x, i.y, size * grown, i.alpha * icons);
+                    }
+                    Icons::Draw(a_c, i.kind, i.x, i.y, size * grown, i.alpha * icons, i.shade);
+                }
             }
             for (const auto& q : a_f.quests) {
                 Icons::Draw(a_c, q.kind, q.x, q.y, size * 1.15f, q.alpha * icons, q.shade);
@@ -2832,14 +3958,16 @@ namespace MiniMap
             const auto& list = a_f.hoverQuest ? a_f.quests : a_f.icons;
             if (a_f.hover >= 0 && static_cast<std::size_t>(a_f.hover) < list.size()) {
                 const auto& i = list[a_f.hover];
+                if (i.fav) {
+                    FavRing(a_c, i.x, i.y, size * 1.45f, a);
+                }
                 Icons::Draw(a_c, i.kind, i.x, i.y, size * 1.45f, a);
             }
         }
 
-        void DrawMinimap(ImGui::ImDrawList* a_dl, const Frame& a_f, float a_k)
+        void DrawMinimap(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            using V2 = ImGui::ImVec2;
-            const bool  vanilla = Settings::Map().look.style == 1;
+            using V2 = Canvas::V2;
             const V2    centre{ (a_f.mx0 + a_f.mx1) * 0.5f, (a_f.my0 + a_f.my1) * 0.5f };
             const float rim = (a_f.mx1 - a_f.mx0) * 0.5f;
             // the square's corners: rounded as set (never past a circle); with a frame's picture as round as its hole's
@@ -2847,140 +3975,175 @@ namespace MiniMap
             const auto  framed = Settings::Map().minimapFrame ? Icons::Frame(Settings::Map().look.frameStyle, a_f.round) : nullptr;
             const float corner = a_f.round ? rim : framed ? rim * Icons::kFrameCorner : std::clamp(Settings::Map().minimapCorner * a_k, 0.0f, rim);
             const float a = a_f.alpha;
-            const auto  background = Faded(vanilla ? Rgb(16, 15, 13, 200) : Rgb(8, 10, 16, 175), a);
-            if (a_f.round) {
-                ImGui::ImDrawListManager::AddCircleFilled(a_dl, centre, rim, background, 96);
+            const auto  background = Faded(Rgb(16, 15, 13), a * Settings::Map().backdrop);
+            if (Settings::Map().backdrop <= 0.0f) {
+                // nothing behind the map: the game itself where it is empty
+            } else if (a_f.round) {
+                a_c.Disc(centre, rim, background);
             } else {
-                ImGui::ImDrawListManager::AddRectFilled(a_dl, V2{ a_f.mx0, a_f.my0 }, V2{ a_f.mx1, a_f.my1 }, background, corner, 0);
+                a_c.RoundFill(V2{ a_f.mx0, a_f.my0 }, V2{ a_f.mx1, a_f.my1 }, background, corner);
             }
-            ImGui::ImDrawListManager::PushClipRect(a_dl, V2{ a_f.mx0, a_f.my0 }, V2{ a_f.mx1, a_f.my1 }, true);
             if (a_f.view) {
-                // drawn again every frame (an unchanged picture is shown again by MapMesh without drawing)
-                const auto tex = MapMesh::Render(*a_f.view);
-                if (tex && corner > 0.5f) {  // the picture's corners rounded off (a circle: all the way)
-                    ImGui::ImDrawListManager::AddImageRounded(a_dl, tex, V2{ a_f.mx0, a_f.my0 }, V2{ a_f.mx1, a_f.my1 }, V2{ 0.0f, 0.0f }, V2{ 1.0f, 1.0f }, Faded(Rgb(255, 255, 255), a), corner, 0);
-                } else if (tex) {
-                    ImGui::ImDrawListManager::AddImage(a_dl, tex, V2{ a_f.mx0, a_f.my0 }, V2{ a_f.mx1, a_f.my1 }, V2{ 0.0f, 0.0f }, V2{ 1.0f, 1.0f }, Faded(Rgb(255, 255, 255), a));
+                // asked for every frame (an unchanged picture is shown again by MapMesh without drawing); its corners
+                // rounded off (a circle: all the way)
+                float uv[6];
+                if (const auto tex = MapMesh::Render(*a_f.view, uv)) {
+                    a_c.RoundImage(tex, V2{ a_f.mx0, a_f.my0 }, V2{ a_f.mx1, a_f.my1 }, Faded(Rgb(255, 255, 255), a), corner, uv);
                 }
             }
-            ImGuiCanvas canvas(a_dl);
-            DrawMarkers(canvas, a_f, a_k);
-            ImGui::ImDrawListManager::PopClipRect(a_dl);
+            const MapMesh::TaskTimer putTogether{ MapMesh::Task::kSprites };
+            a_c.Clip(V2{ a_f.mx0, a_f.my0 }, V2{ a_f.mx1, a_f.my1 });
+            DrawMarkers(a_c, a_f, a_k);
+            a_c.Unclip();
             const float fa = a * Settings::Map().look.frameOpacity;  // the frame as opaque as set
             if (!Settings::Map().minimapFrame || fa <= 0.0f) {
                 // no frame: the picture's own edge only
             } else if (framed) {
                 // a frame's picture: its hole over ours, the band round it
                 const float half = rim / Icons::kFrameHole;
-                ImGui::ImDrawListManager::AddImage(a_dl, framed, V2{ centre.x - half, centre.y - half }, V2{ centre.x + half, centre.y + half }, V2{ 0.0f, 0.0f }, V2{ 1.0f, 1.0f }, Faded(Tinted(Rgb(255, 255, 255), Settings::Map().look.frameColor), fa));
-            } else if (vanilla) {
-                DrawVanillaFrame(a_dl, a_f.mx0, a_f.my0, a_f.mx1, a_f.my1, corner, a_f.round, a_k, fa);
-            } else if (a_f.round) {
-                ImGui::ImDrawListManager::AddCircle(a_dl, centre, rim, Faded(Tinted(Rgb(150, 120, 75), Settings::Map().look.frameColor), fa), 96, 1.5f * a_k);
+                a_c.Image(framed, V2{ centre.x - half, centre.y - half }, V2{ centre.x + half, centre.y + half }, Faded(Rgb(255, 255, 255), fa));  // as it was painted: the colour set is the drawn frame's
             } else {
-                ImGui::ImDrawListManager::AddRect(a_dl, V2{ a_f.mx0, a_f.my0 }, V2{ a_f.mx1, a_f.my1 }, Faded(Tinted(Rgb(150, 120, 75), Settings::Map().look.frameColor), fa), corner, 0, 1.5f * a_k);
+                DrawFrame(a_c, a_f.mx0, a_f.my0, a_f.mx1, a_f.my1, corner, a_f.round, a_k, fa);
             }
+        }
+
+        // the legend's colours, as set: one of them this opaque (0 .. 255); a text's own shade kept, moved with the colour set
+        Canvas::Color LegendTint(const float (&a_rgb)[3], float a_alpha)
+        {
+            return Rgb(static_cast<int>(a_rgb[0] * 255.0f + 0.5f), static_cast<int>(a_rgb[1] * 255.0f + 0.5f), static_cast<int>(a_rgb[2] * 255.0f + 0.5f), static_cast<int>(a_alpha));
+        }
+        Canvas::Color LegendText(int a_r, int a_g, int a_b, float a_alpha)
+        {
+            const auto& c = Settings::Map().look.legendText;
+            const auto  of = [&](int a_v, int a_i, float a_was) { return std::clamp(static_cast<int>(static_cast<float>(a_v) * c[a_i] / a_was + 0.5f), 0, 255); };
+            return Rgb(of(a_r, 0, 0.9255f), of(a_g, 1, 0.9098f), of(a_b, 2, 0.8627f), static_cast<int>(a_alpha));
         }
 
         // the legend's panel and icons (the names are text: DrawLegendNames); a hidden kind dimmed, the row under the
         // cursor lit
         void DrawLegend(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            const bool  vanilla = Settings::Map().look.style == 1;
             const auto& show = Settings::Map().show;
+            const auto& look = Settings::Map().look;
             const auto  l = LegendOf(a_f.mx1, a_f.my0, a_k);
-            a_c.Fill({ l.x0, l.y0 }, { l.x1, l.y1 }, vanilla ? Rgb(20, 19, 16, 215) : Rgb(10, 12, 18, 215));
+            const float corner = 12.0f * a_k;
+            a_c.RoundFill({ l.x0, l.y0 }, { l.x1, l.y1 }, LegendTint(look.legendColor, 255.0f * look.legendOpacity), corner);
             {
                 // the fold button: a minus unfolded, a plus folded
                 float fx0, fy0, fx1, fy1;
                 l.FoldBox(fx0, fy0, fx1, fy1);
-                a_c.Fill({ fx0, fy0 }, { fx1, fy1 }, l.Fold(a_f.cursorX, a_f.cursorY) ? Rgb(255, 255, 255, 50) : Rgb(255, 255, 255, 24));
-                const float mx = (fx0 + fx1) * 0.5f, my = (fy0 + fy1) * 0.5f, arm = (fx1 - fx0) * 0.28f;
-                a_c.Line({ mx - arm, my }, { mx + arm, my }, Rgb(236, 232, 220), 2.0f * a_k);
-                if (!l.open) {
-                    a_c.Line({ mx, my - arm }, { mx, my + arm }, Rgb(236, 232, 220), 2.0f * a_k);
+                a_c.RoundFill({ fx0, fy0 }, { fx1, fy1 }, LegendTint(look.legendButton, l.Fold(a_f.cursorX, a_f.cursorY) ? 50.0f : 24.0f), 7.0f * a_k);
+                // its bars in whole pixels, as even or odd as the button: exactly in its middle
+                const float mx = (fx0 + fx1) * 0.5f, my = (fy0 + fy1) * 0.5f, arm = std::round((fx1 - fx0) * 0.27f), thick = std::max(std::round(a_k), 1.0f);
+                a_c.Fill({ mx - arm, my - thick }, { mx + arm, my + thick }, LegendText(236, 232, 220, 255.0f));
+                if (const float up = arm * (1.0f - l.shown); up > thick) {  // the plus's upright grows as it folds
+                    a_c.Fill({ mx - thick, my - up }, { mx + thick, my - thick }, LegendText(236, 232, 220, 255.0f));
+                    a_c.Fill({ mx - thick, my + thick }, { mx + thick, my + up }, LegendText(236, 232, 220, 255.0f));
                 }
             }
-            if (!l.open) {
+            if (l.shown <= 0.01f) {
                 return;
             }
-            const int under = l.At(a_f.cursorX, a_f.cursorY);
-            for (std::size_t i = 0; i < Icons::kCount; ++i) {
-                const float y = l.top + l.row * static_cast<float>(i);
-                if (static_cast<int>(i) == under) {
-                    a_c.Fill({ l.x0 + 3.0f * a_k, y }, { l.x1 - 3.0f * a_k, y + l.row }, Rgb(255, 255, 255, 30));
+            // what it lists: uncovered from the top as it unfolds, and so each group
+            const float bottom = l.y1 - 2.0f * a_k;
+            const int   lit = l.At(a_f.cursorX, a_f.cursorY);
+            for (int i = 0; i < l.count; ++i) {
+                const auto& r = l.rows[i];
+                const float cy = r.y + l.row * 0.5f;
+                if (r.kind >= 0) {
+                    a_c.Clip({ l.x0, l.under[r.group].y0 }, { l.x1, std::max(std::min(bottom, l.under[r.group].y1), l.under[r.group].y0) });
+                    if (i == lit) {
+                        a_c.RoundFill({ l.x0 + 6.0f * a_k, r.y }, { l.x1 - 6.0f * a_k, r.y + l.row }, LegendTint(look.legendButton, 30.0f), 7.0f * a_k);
+                    }
+                    Icons::Draw(a_c, static_cast<Icons::Kind>(r.kind), l.x0 + 34.0f * a_k, cy, 22.0f * a_k, (show[r.kind] ? 1.0f : 0.3f) * l.shown * l.under[r.group].shown);
+                    continue;
                 }
-                Icons::Draw(a_c, static_cast<Icons::Kind>(i), l.x0 + 24.0f * a_k, y + l.row * 0.5f, 22.0f * a_k, show[i] ? 1.0f : 0.3f);
+                a_c.Clip({ l.x0, l.y0 }, { l.x1, bottom });
+                const bool onSwitch = i == lit && l.OnSwitch(a_f.cursorX);
+                a_c.RoundFill({ l.x0 + 6.0f * a_k, r.y + a_k }, { l.x1 - 6.0f * a_k, r.y + l.row - a_k }, LegendTint(look.legendButton, (i == lit && !onSwitch ? 40.0f : 16.0f) * l.shown), 7.0f * a_k);
+                // an arrow to the right, turning down as the group unfolds
+                {
+                    const float turn = l.under[r.group].shown * 1.5707963f, c = std::cos(turn), sn = std::sin(turn), size = 5.0f * a_k, cx = l.x0 + 20.0f * a_k;
+                    const auto  at = [&](float a_x, float a_y) { return Canvas::V2{ cx + (a_x * c - a_y * sn) * size, cy + (a_x * sn + a_y * c) * size }; };
+                    a_c.Triangle(at(-0.6f, -1.0f), at(1.0f, 0.0f), at(-0.6f, 1.0f), LegendText(200, 190, 165, 255.0f * l.shown));
+                }
+                // its switch: all shown (right, lit), some (the middle), none (left)
+                float      sx0, sy0, sx1, sy1;
+                const int  state = GroupState(r.group);
+                l.SwitchBox(r, sx0, sy0, sx1, sy1);
+                const float half = (sy1 - sy0) * 0.5f, knob = std::lerp(sx0 + half, sx1 - half, static_cast<float>(state) * 0.5f);
+                a_c.RoundFill({ sx0, sy0 }, { sx1, sy1 }, state == 0 ? LegendTint(look.legendButton, (onSwitch ? 70.0f : 38.0f) * l.shown) : LegendTint(look.legendSwitch, (onSwitch ? 235.0f : state == 2 ? 190.0f : 110.0f) * l.shown), half);
+                a_c.Disc({ knob, (sy0 + sy1) * 0.5f }, half - 2.0f * a_k, Rgb(240, 236, 224, static_cast<int>(255.0f * l.shown)));
             }
+            a_c.Clip({ l.x0, l.y0 }, { l.x1, bottom });
             const int pressed = l.Button(a_f.cursorX, a_f.cursorY);
             for (int b = 0; b < 2; ++b) {
                 float bx0, bx1;
                 l.ButtonBox(b, bx0, bx1);
-                a_c.Fill({ bx0, l.buttons }, { bx1, l.buttons + l.row }, b == pressed ? Rgb(255, 255, 255, 50) : Rgb(255, 255, 255, 24));
+                a_c.RoundFill({ bx0, l.buttons }, { bx1, l.buttons + l.row }, LegendTint(look.legendButton, (b == pressed ? 50.0f : 24.0f) * l.shown), 9.0f * a_k);
             }
+            a_c.Clip({ a_f.mx0, a_f.my0 }, { a_f.mx1, a_f.my1 });  // the map's own again
         }
 
         // the local map: the picture over the game's own (its bottom bar left free), the markers, a frame just inside
         // its edges (it fills the screen)
         void DrawLocal(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            const bool vanilla = Settings::Map().look.style == 1;
-            a_c.Fill({ a_f.mx0, a_f.my0 }, { a_f.mx1, a_f.my1 }, vanilla ? Rgb(20, 19, 16) : Rgb(10, 12, 18));
+            a_c.Fill({ a_f.mx0, a_f.my0 }, { a_f.mx1, a_f.my1 }, Rgb(20, 19, 16));
             if (a_f.view) {
-                if (const auto tex = MapMesh::Render(*a_f.view)) {
-                    a_c.Image(tex, { a_f.mx0, a_f.my0 }, { a_f.mx1, a_f.my1 }, Rgb(255, 255, 255));
+                float uv[6];
+                if (const auto tex = MapMesh::Render(*a_f.view, uv)) {
+                    a_c.RoundImage(tex, { a_f.mx0, a_f.my0 }, { a_f.mx1, a_f.my1 }, Rgb(255, 255, 255), 0.0f, uv);
                 }
             }
             DrawMarkers(a_c, a_f, a_k);
             DrawLegend(a_c, a_f, a_k);
+            if (a_f.padRing) {
+                Icons::DrawCursor(a_c, a_f.cursorX, a_f.cursorY, kRingRadius * a_k, a_f.ringOn);
+            }
         }
 
-        // the place's name over the local map (ImGui: the only text)
-        void DrawTitle(ImGui::ImDrawList* a_dl, const Frame& a_f, float a_k)
+        // the place's name over the local map
+        void DrawTitle(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            using V2 = ImGui::ImVec2;
-            namespace D = ImGui::ImDrawListManager;
-            const auto font = ImGui::GetFont();
-            if (a_f.title.empty() || !font) {
+            using V2 = Canvas::V2;
+            if (a_f.title.empty()) {
                 return;
             }
-            const bool  vanilla = Settings::Map().look.style == 1;
-            const float base = ImGui::GetFontSize();
+            const float base = kTextBase;
             const float size = 30.0f * a_k;
-            const auto  ts = ImGui::CalcTextSize(a_f.title.c_str());
+            const auto  ts = TextSize(a_f.title.c_str());
             const float kk = base > 0.0f ? size / base : 1.0f;
             const V2    at{ (a_f.mx0 + a_f.mx1) * 0.5f - ts.x * kk * 0.5f, a_f.my0 + std::max(18.0f * a_k, CompassRoom(a_k) + 4.0f * a_k) };  // under the compass's letter
-            D::AddText(a_dl, font, size, V2{ at.x + 2.0f * a_k, at.y + 2.0f * a_k }, Rgb(0, 0, 0, 220), a_f.title.c_str());
-            D::AddText(a_dl, font, size, at, vanilla ? Rgb(236, 232, 220) : Rgb(225, 230, 240), a_f.title.c_str());
+            a_c.Text(size, V2{ at.x + 2.0f * a_k, at.y + 2.0f * a_k }, Rgb(0, 0, 0, 220), a_f.title);
+            a_c.Text(size, at, Rgb(236, 232, 220), a_f.title);
             if (a_f.cleared) {
                 const char* text = Lang::T(Lang::S::Cleared);
                 const float lesser = 20.0f * a_k;
-                const auto  cs = ImGui::CalcTextSize(text);
+                const auto  cs = TextSize(text);
                 const float ck = base > 0.0f ? lesser / base : 1.0f;
                 const V2    under{ (a_f.mx0 + a_f.mx1) * 0.5f - cs.x * ck * 0.5f, at.y + ts.y * kk + 2.0f * a_k };
-                D::AddText(a_dl, font, lesser, V2{ under.x + 1.5f * a_k, under.y + 1.5f * a_k }, Rgb(0, 0, 0, 220), text);
-                D::AddText(a_dl, font, lesser, under, Rgb(150, 205, 140), text);
+                a_c.Text(lesser, V2{ under.x + 1.5f * a_k, under.y + 1.5f * a_k }, Rgb(0, 0, 0, 220), text);
+                a_c.Text(lesser, under, Rgb(150, 205, 140), text);
             }
         }
 
         // the place's name under (or over) the minimap, as set: its size and colour; clear of a frame's picture
-        void DrawZoneName(ImGui::ImDrawList* a_dl, const Frame& a_f, float a_k)
+        void DrawZoneName(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            using V2 = ImGui::ImVec2;
-            namespace D = ImGui::ImDrawListManager;
-            const auto  font = ImGui::GetFont();
+            using V2 = Canvas::V2;
             const auto& s = Settings::Map();
             const bool  name = s.zoneName && !a_f.title.empty();
-            if ((!name && !a_f.cleared) || !font) {
+            if ((!name && !a_f.cleared)) {
                 return;
             }
-            const float base = ImGui::GetFontSize();
+            const float base = kTextBase;
             const float size = s.zoneSize * a_k;
             const float lesser = size * 0.8f;
             const char* cleared = Lang::T(Lang::S::Cleared);
             // the lines: the name, "Cleared" under it (smaller)
             const auto  measure = [&](const char* a_text, float a_size) {
-                const auto  ts = ImGui::CalcTextSize(a_text);
+                const auto  ts = TextSize(a_text);
                 const float k = base > 0.0f ? a_size / base : 1.0f;
                 return std::pair{ ts.x * k, ts.y * k };
             };
@@ -2994,10 +4157,10 @@ namespace MiniMap
             y = std::clamp(y, 2.0f * a_k, std::max(screenH.load() - h - 2.0f * a_k, 2.0f * a_k));  // kept on the screen
             const float alpha = a_f.alpha;
             const float mid = (a_f.mx0 + a_f.mx1) * 0.5f;
-            const auto  line = [&](const char* a_text, float a_size, float a_w, ImGui::ImU32 a_colour) {
+            const auto  line = [&](const char* a_text, float a_size, float a_w, Canvas::Color a_colour) {
                 const V2 at{ mid - a_w * 0.5f, y };
-                D::AddText(a_dl, font, a_size, V2{ at.x + 1.5f * a_k, at.y + 1.5f * a_k }, Faded(Rgb(0, 0, 0, 220), alpha), a_text);
-                D::AddText(a_dl, font, a_size, at, Faded(a_colour, alpha), a_text);
+                a_c.Text(a_size, V2{ at.x + 1.5f * a_k, at.y + 1.5f * a_k }, Faded(Rgb(0, 0, 0, 220), alpha), a_text);
+                a_c.Text(a_size, at, Faded(a_colour, alpha), a_text);
             };
             if (name) {
                 line(a_f.title.c_str(), size, nameSize.first,
@@ -3010,12 +4173,10 @@ namespace MiniMap
         }
 
         // N, E, S, W just inside the rim, where those ways lie on the picture (north red); the letters as the language has them
-        void DrawCompass(ImGui::ImDrawList* a_dl, const Frame& a_f, float a_k)
+        void DrawCompass(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            using V2 = ImGui::ImVec2;
-            namespace D = ImGui::ImDrawListManager;
-            const auto font = ImGui::GetFont();
-            if (!Settings::Map().compass || !font) {
+            using V2 = Canvas::V2;
+            if (!Settings::Map().compass) {
                 return;
             }
             std::vector<std::string> letters;
@@ -3032,7 +4193,7 @@ namespace MiniMap
                     letters = { "N", "E", "S", "W" };
                 }
             }
-            const float base = ImGui::GetFontSize();
+            const float base = kTextBase;
             const float size = CompassSize(a_f.local, a_k);
             const float kk = base > 0.0f ? size / base : 1.0f;
             const float inset = CompassInset(a_f.local, a_k);
@@ -3056,238 +4217,309 @@ namespace MiniMap
                     }
                 }
                 const auto& text = letters[static_cast<std::size_t>(i)];
-                const auto  ts = ImGui::CalcTextSize(text.c_str());
+                const auto  ts = TextSize(text.c_str());
                 const V2    at{ centre.x + ux * t - ts.x * kk * 0.5f, centre.y + uy * t - ts.y * kk * 0.5f };
                 const auto  colour = i == 0 ? Rgb(235, 85, 60) : Rgb(236, 232, 220);
-                D::AddText(a_dl, font, size, V2{ at.x + 1.5f * a_k, at.y + 1.5f * a_k }, Faded(Rgb(0, 0, 0, 220), alpha), text.c_str());
-                D::AddText(a_dl, font, size, at, Faded(colour, alpha), text.c_str());
+                a_c.Text(size, V2{ at.x + 1.5f * a_k, at.y + 1.5f * a_k }, Faded(Rgb(0, 0, 0, 220), alpha), text);
+                a_c.Text(size, at, Faded(colour, alpha), text);
             }
         }
 
         // the keys, at the bottom: on to the world map, closed
-        void DrawHint(ImGui::ImDrawList* a_dl, const Frame& a_f, float a_k)
+        void DrawHint(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            using V2 = ImGui::ImVec2;
-            namespace D = ImGui::ImDrawListManager;
-            const auto font = ImGui::GetFont();
-            if (!font) {
-                return;
-            }
+            using V2 = Canvas::V2;
             const auto  turn = Settings::BindName(kRotateKey, 0);
-            const auto  text = padInUse ? std::format("X  {}        LS  {}        RS  {}        LT / RT  {}        R3  {}        B  {}", Lang::T(Lang::S::HintWorld),
-                                                         Lang::T(Lang::S::HintMove), Lang::T(Lang::S::HintRotate), Lang::T(Lang::S::HintZoom), Lang::T(Lang::S::HintReset), Lang::T(Lang::S::HintClose)) :
-                              std::format("M  {}        {}  {}        R  {}        Esc  {}", Lang::T(Lang::S::HintWorld), turn, Lang::T(Lang::S::HintRotate), Lang::T(Lang::S::HintReset), Lang::T(Lang::S::HintClose));
-            const float base = ImGui::GetFontSize();
+            const auto& s = Settings::Map();
+            const auto  key = padInUse ? s.markKeyPad : s.markKey;
+            const auto  mark = key != 0 ? std::format("{}  {}        ", Settings::BindName(key, padInUse ? s.markModPad : s.markMod), Lang::T(Lang::S::HintMark)) : std::string();
+            const auto  text = padInUse ? std::format("D-pad {}        X  {}        LS  {}        RS  {}        LT / RT  {}        R3  {}        {}B  {}",
+                                                         padRing ? std::format(">  {}", Lang::T(Lang::S::Legend)) : std::format("<  {}", Lang::T(Lang::S::HintCursor)), Lang::T(Lang::S::HintWorld),
+                                                         Lang::T(Lang::S::HintMove), Lang::T(Lang::S::HintRotate), Lang::T(Lang::S::HintZoom), Lang::T(Lang::S::HintReset), mark, Lang::T(Lang::S::HintClose)) :
+                              std::format("M  {}        {}  {}        {}R  {}        Esc  {}", Lang::T(Lang::S::HintWorld), turn, Lang::T(Lang::S::HintRotate), mark, Lang::T(Lang::S::HintReset), Lang::T(Lang::S::HintClose));
+            const float base = kTextBase;
             const float size = 24.0f * a_k;
-            const auto  ts = ImGui::CalcTextSize(text.c_str());
+            const auto  ts = TextSize(text.c_str());
             const float kk = base > 0.0f ? size / base : 1.0f;
             const V2    at{ (a_f.mx0 + a_f.mx1) * 0.5f - ts.x * kk * 0.5f, a_f.my1 - 48.0f * a_k };
-            D::AddText(a_dl, font, size, V2{ at.x + 2.0f * a_k, at.y + 2.0f * a_k }, Rgb(0, 0, 0, 200), text.c_str());
-            D::AddText(a_dl, font, size, at, Rgb(225, 220, 205, 230), text.c_str());
+            a_c.Text(size, V2{ at.x + 2.0f * a_k, at.y + 2.0f * a_k }, Rgb(0, 0, 0, 200), text);
+            a_c.Text(size, at, Rgb(225, 220, 205, 230), text);
         }
 
         // the performance panel (the detailed log on): what the map costs, a second's worth, in the corner the minimap
         // leaves free
-        void DrawPerf(ImGui::ImDrawList* a_dl, float a_k)
+        void DrawPerf(Canvas& a_c, float a_k)
         {
-            using V2 = ImGui::ImVec2;
-            namespace D = ImGui::ImDrawListManager;
+            using V2 = Canvas::V2;
             const auto& s = Settings::Map();
-            const auto  font = ImGui::GetFont();
             const auto  st = MapMesh::Live();
-            if (!s.debugLog || !font || !st.valid) {
+            if (!s.debugLog || !st.valid) {
                 return;
             }
-            std::vector<std::pair<std::string, ImGui::ImU32>> lines;
-            const auto  plain = Rgb(225, 222, 210), dim = Rgb(150, 148, 140), head = Rgb(240, 200, 110);
-            const auto  warn = [&](float a_v, float a_bad) { return a_v >= a_bad ? Rgb(240, 110, 90) : plain; };
-            lines.emplace_back("Detailed MiniMap - performance", head);
-            lines.emplace_back(std::format("{:.0f} fps, {:.1f} ms a frame", st.fps, st.frameMs), plain);
-            lines.emplace_back("main thread", dim);
-            lines.emplace_back(std::format("  map update   {:.2f} ms  (max {:.2f})", st.updateMs, st.updateMax), warn(st.updateMax, 4.0f));
-            lines.emplace_back(std::format("  gathering    {:.2f} ms  (max {:.2f})", st.workMs, st.workMax), warn(st.workMax, 2.0f));
-            lines.emplace_back("render thread", dim);
-            lines.emplace_back(std::format("  picture      {:.2f} ms  (max {:.2f})", st.renderMs, st.renderMax), warn(st.renderMax, 3.0f));
-            lines.emplace_back(std::format("  drawn {} /s, reused {} /s", st.redraws, st.reused), plain);
-            lines.emplace_back(std::format("  last: {} instances, {}k triangles, {} draws", st.drawnInstances, st.drawnTriangles / 1000, st.drawCalls), plain);
-            lines.emplace_back("memory", dim);
-            lines.emplace_back(std::format("  GPU models   {:.1f} MB", st.gpuMB), plain);
-            lines.emplace_back(std::format("  GPU pictures {:.1f} MB", st.picturesMB), plain);
-            lines.emplace_back(std::format("  RAM          {:.1f} MB", st.cpuMB), plain);
-            lines.emplace_back("map", dim);
-            lines.emplace_back(std::format("  {} references, {} placed, {}k triangles", st.refs, st.placed, st.placedTriangles / 1000), plain);
-            lines.emplace_back(std::format("  {} models: {} shared, {} on GPU", st.models, st.shared, st.onGpu), plain);
-            lines.emplace_back(std::format("  being read {}, failed {}", st.decoding, st.failed), plain);
-            lines.emplace_back(std::format("  queues: decode {}, GPU reads {}, events {}", st.decodeQueue, st.gpuReads, st.events), plain);
-            lines.emplace_back(std::format("  a second: {} refs, {} models, {} uploads, {} sweeps", st.refsTaken, st.modelsMade, st.uploads, st.passes), plain);
+            // a line: what it is on the left, one or two numbers in columns at the right; a section's head has a bar under it
+            struct Row
+            {
+                std::string  label, first, second;
+                Canvas::Color colour, numbers;
+                float        share = -1.0f;    // a head: this much of a frame (the bar)
+                float        size = 1.0f, gap = 0.0f;  // of the text's; the room over it, in rows
+            };
+            static std::vector<Row> rows;  // written anew when the numbers are (once a second)
+            static std::uint32_t    written = 0;
+            const auto plain = Rgb(228, 225, 214), dim = Rgb(150, 148, 140), gold = Rgb(240, 200, 110), bad = Rgb(240, 110, 90);
+            const auto cpuColour = Rgb(110, 180, 245), gpuColour = Rgb(135, 215, 125), mapColour = Rgb(215, 180, 130);
+            const auto ms = [](float a_v) { return std::format("{:.2f}", a_v); };
+            const auto head = [&](const char* a_name, std::string a_value, std::string a_more, Canvas::Color a_colour, float a_share) {
+                rows.push_back({ a_name, std::move(a_value), std::move(a_more), a_colour, a_colour, a_share, 1.15f, 0.55f });
+            };
+            const auto timed = [&](const char* a_name, float a_mean, float a_max, float a_much) {
+                rows.push_back({ a_name, ms(a_mean), ms(a_max), plain, a_max >= a_much ? bad : plain });
+            };
+            const auto fact = [&](const char* a_name, std::string a_value, bool a_bad = false) { rows.push_back({ a_name, "", std::move(a_value), dim, a_bad ? bad : plain }); };
+            if (rows.empty() || written != st.serial) {
+                written = st.serial;
+                rows.clear();
+                const float whole = std::max(st.frameMs, 0.01f);
+                const float cpu = st.updateMs + st.drawMs;
+                const auto  percent = [&](float a_ms) { return std::format("{:.1f}%", a_ms / whole * 100.0f); };
+
+                const auto task = [&](const char* a_name, MapMesh::Task a_task) {
+                    timed(a_name, st.taskMs[static_cast<std::size_t>(a_task)], st.taskMax[static_cast<std::size_t>(a_task)], 2.0f);
+                };
+                rows.push_back({ "Detailed MiniMap", "", std::format("{:.0f} fps   {:.1f} ms", st.fps, st.frameMs), gold, plain, -1.0f, 1.1f });
+                rows.push_back({ "ms a frame", "mean", "max", dim, dim });
+
+                head("CPU", ms(cpu) + " ms", percent(cpu), cpuColour, cpu / whole);
+                timed("Map update", st.updateMs, st.updateMax, 4.0f);
+                timed("   reading the world", st.workMs, st.workMax, 2.0f);
+                task("   finding icons", MapMesh::Task::kIcons);
+                task("   quests", MapMesh::Task::kQuests);
+                task("   paths", MapMesh::Task::kPaths);
+                task("   laying the map out", MapMesh::Task::kLayOut);
+                timed("Drawing", st.drawMs, st.drawMax, 4.0f);
+                timed("   3D picture", st.renderMs, st.renderMax, 3.0f);
+                task("   new models to the GPU", MapMesh::Task::kStream);
+                task("   icons and text", MapMesh::Task::kSprites);
+                task("   sending them", MapMesh::Task::kSend);
+                task("This log (not in the sum)", MapMesh::Task::kLog);
+                fact("Memory", std::format("{:.1f} MB", st.cpuMB));
+
+                if (st.gpuTimed) {
+                    const float gpu = st.gpuMs + st.gpuSpriteMs;
+                    head("GPU", ms(gpu) + " ms", percent(gpu), gpuColour, gpu / whole);
+                    timed("3D picture", st.gpuMs, st.gpuMax, 4.0f);
+                    fact("   one redraw", std::format("{:.2f} ms", st.gpuEach));
+                    timed("Icons and text", st.gpuSpriteMs, st.gpuSpriteMax, 2.0f);
+                } else {
+                    head("GPU", "", "not measured yet", gpuColour, 0.0f);
+                }
+                fact("   redrawn / reused a second", std::format("{} / {}", st.redraws, st.reused));
+                fact("   triangles / draw calls", std::format("{}k / {}", st.drawnTriangles / 1000, st.drawCalls));
+                fact("Memory: models / pictures", std::format("{:.1f} / {:.1f} MB", st.gpuMB, st.picturesMB));
+
+                head("Map", "", std::format("{}k triangles", st.placedTriangles / 1000), mapColour, -1.0f);
+                fact("References / meshes placed", std::format("{} / {}", st.refs, st.placed));
+                fact("Models / on the GPU", std::format("{} / {}", st.models, st.onGpu));
+                fact("Being read / failed", std::format("{} / {}", st.decoding, st.failed));
+                fact("Waiting: decode / GPU / events", std::format("{} / {} / {}", st.decodeQueue, st.gpuReads, st.events));
+                fact("A second: refs / models / uploads", std::format("{} / {} / {}", st.refsTaken, st.modelsMade, st.uploads));
+            }
 
             const float size = 17.0f * a_k;
-            const float base = ImGui::GetFontSize();
-            const float kk = base > 0.0f ? size / base : 1.0f;
-            float       width = 0.0f;
-            for (const auto& [text, col] : lines) {
-                width = std::max(width, ImGui::CalcTextSize(text.c_str()).x * kk);
+            const float base = kTextBase;
+            const auto  wide = [&](const std::string& a_text, float a_size) { return a_text.empty() || base <= 0.0f ? 0.0f : TextSize(a_text.c_str()).x * a_size / base; };
+            const float line = size * 1.2f, pad = 12.0f * a_k, column = 62.0f * a_k, bar = 3.0f * a_k;
+            float       width = 270.0f * a_k, height = 0.0f;
+            for (const auto& row : rows) {
+                const float numbers = row.first.empty() ? wide(row.second, size * row.size) : column + wide(row.first, size * row.size);
+                width = std::max(width, wide(row.label, size * row.size) + numbers + 18.0f * a_k);
+                height += line * (row.size + row.gap) + (row.share >= 0.0f ? bar * 2.0f : 0.0f);
             }
-            const float row = size * 1.15f, pad = 10.0f * a_k;
-            const float w = width + pad * 2.0f, h = row * static_cast<float>(lines.size()) + pad * 2.0f;
+            const float w = width + pad * 2.0f, h = height + pad * 2.0f;
             // the minimap's side of the screen (top or bottom), the other corner
             const bool  right = (s.anchor & 1) == 0, bottom = (s.anchor & 2) != 0;
             const float x0 = right ? screenW - w - 16.0f * a_k : 16.0f * a_k;
             const float y0 = bottom ? screenH - h - 16.0f * a_k : 16.0f * a_k;
-            D::AddRectFilled(a_dl, V2{ x0, y0 }, V2{ x0 + w, y0 + h }, Rgb(12, 12, 14, 205), 6.0f * a_k, 0);
-            D::AddRect(a_dl, V2{ x0, y0 }, V2{ x0 + w, y0 + h }, Rgb(120, 110, 90, 200), 6.0f * a_k, 0, 1.0f * a_k);
+            const float left = x0 + pad, edge = x0 + w - pad;
+            a_c.RoundFill(V2{ x0, y0 }, V2{ x0 + w, y0 + h }, Rgb(12, 13, 16, 220), 7.0f * a_k);
             float y = y0 + pad;
-            for (const auto& [text, col] : lines) {
-                D::AddText(a_dl, font, size, V2{ x0 + pad, y }, col, text.c_str());
-                y += row;
+            for (const auto& row : rows) {
+                const float text = size * row.size;
+                y += line * row.gap;
+                a_c.Text(text, V2{ left, y }, row.colour, row.label);
+                if (!row.first.empty()) {
+                    a_c.Text(text, V2{ edge - column - wide(row.first, text), y }, row.colour == dim ? dim : row.share >= 0.0f ? row.numbers : plain, row.first);
+                }
+                a_c.Text(text, V2{ edge - wide(row.second, text), y }, row.numbers, row.second);
+                y += line * row.size;
+                if (row.share >= 0.0f) {
+                    // the whole bar is a whole frame
+                    const float full = edge - left;
+                    a_c.RoundFill(V2{ left, y }, V2{ edge, y + bar }, Rgb(255, 255, 255, 28), bar * 0.5f);
+                    a_c.RoundFill(V2{ left, y }, V2{ left + std::max(full * std::min(row.share, 1.0f), bar), y + bar }, row.colour, bar * 0.5f);
+                    y += bar * 2.0f;
+                }
             }
         }
 
         // the legend's title and names (its panel and icons: DrawLegend)
-        void DrawLegendNames(ImGui::ImDrawList* a_dl, const Frame& a_f, float a_k)
+        void DrawLegendNames(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            using V2 = ImGui::ImVec2;
-            namespace D = ImGui::ImDrawListManager;
-            const auto font = ImGui::GetFont();
-            if (!font) {
-                return;
-            }
+            using V2 = Canvas::V2;
             const auto& show = Settings::Map().show;
             const auto  l = LegendOf(a_f.mx1, a_f.my0, a_k);
-            const float base = ImGui::GetFontSize();
-            const auto  text = [&](const char* a_text, float a_x, float a_cy, float a_size, ImGui::ImU32 a_col) {
-                const float kk = base > 0.0f ? a_size / base : 1.0f;
-                const float y = a_cy - ImGui::CalcTextSize(a_text).y * kk * 0.5f;
-                D::AddText(a_dl, font, a_size, V2{ a_x + 1.5f * a_k, y + 1.5f * a_k }, Rgb(0, 0, 0, 200), a_text);
-                D::AddText(a_dl, font, a_size, V2{ a_x, y }, a_col, a_text);
+            const float base = kTextBase;
+            const auto  text = [&](const char* a_text, float a_x, float a_cy, float a_size, int a_r, int a_g, int a_b, float a_alpha) {
+                const float y = a_cy - Fonts::Middle(a_size);  // the capitals' middle on the row's
+                a_c.Text(a_size, V2{ a_x + 1.5f * a_k, y + 1.5f * a_k }, Rgb(0, 0, 0, static_cast<int>(200.0f * a_alpha)), a_text);
+                a_c.Text(a_size, V2{ a_x, y }, LegendText(a_r, a_g, a_b, 255.0f * a_alpha), a_text);
             };
             {
-                // level with the fold button (the glyphs sit low in their line: a little up)
+                // level with the fold button
                 float fx0, fy0, fx1, fy1;
                 l.FoldBox(fx0, fy0, fx1, fy1);
-                text(Lang::T(Lang::S::Legend), l.x0 + 14.0f * a_k, (fy0 + fy1) * 0.5f - 3.0f * a_k, 24.0f * a_k, Rgb(236, 232, 220));
+                text(Lang::T(Lang::S::Legend), l.x0 + 14.0f * a_k, (fy0 + fy1) * 0.5f, 24.0f * a_k, 236, 232, 220, 1.0f);
             }
-            if (!l.open) {
+            if (l.shown <= 0.01f) {
                 return;
             }
-            for (std::size_t i = 0; i < Icons::kCount; ++i) {
-                const float cy = l.top + l.row * (static_cast<float>(i) + 0.5f);
-                text(Icons::Name(static_cast<Icons::Kind>(i)), l.x0 + 46.0f * a_k, cy, 21.0f * a_k, show[i] ? Rgb(236, 232, 220) : Rgb(130, 126, 118));
+            const float bottom = l.y1 - 2.0f * a_k;
+            for (int i = 0; i < l.count; ++i) {
+                const auto& r = l.rows[i];
+                const float cy = r.y + l.row * 0.5f;
+                if (r.kind < 0) {
+                    a_c.Clip({ l.x0, l.y0 }, { l.x1, bottom });
+                    text(Icons::Name(static_cast<Icons::Group>(r.group)), l.x0 + 34.0f * a_k, cy, 21.0f * a_k, 236, 226, 200, l.shown);
+                } else {
+                    const auto& u = l.under[r.group];
+                    a_c.Clip({ l.x0, u.y0 }, { l.x1, std::max(std::min(bottom, u.y1), u.y0) });
+                    text(Icons::Name(static_cast<Icons::Kind>(r.kind)), l.x0 + 56.0f * a_k, cy, 20.0f * a_k, show[r.kind] ? 226 : 130, show[r.kind] ? 222 : 126, show[r.kind] ? 210 : 118, l.shown * u.shown);
+                }
             }
+            a_c.Clip({ l.x0, l.y0 }, { l.x1, bottom });
             for (int b = 0; b < 2; ++b) {
                 float bx0, bx1;
                 l.ButtonBox(b, bx0, bx1);
                 const char* label = Lang::T(b == 0 ? Lang::S::ShowAll : Lang::S::HideAll);
                 const float kk = base > 0.0f ? 19.0f * a_k / base : 1.0f;
-                text(label, (bx0 + bx1) * 0.5f - ImGui::CalcTextSize(label).x * kk * 0.5f, l.buttons + l.row * 0.5f, 19.0f * a_k, Rgb(236, 232, 220));
+                text(label, (bx0 + bx1) * 0.5f - TextSize(label).x * kk * 0.5f, l.buttons + l.row * 0.5f, 19.0f * a_k, 236, 232, 220, l.shown);
             }
+            a_c.Unclip();
         }
 
         // the name of the icon under the cursor, to its right, as the game's map has it
-        void DrawHoverName(ImGui::ImDrawList* a_dl, const Frame& a_f, float a_k)
+        void DrawHoverName(Canvas& a_c, const Frame& a_f, float a_k)
         {
-            using V2 = ImGui::ImVec2;
-            namespace D = ImGui::ImDrawListManager;
-            const auto  font = ImGui::GetFont();
+            using V2 = Canvas::V2;
             const auto& list = a_f.hoverQuest ? a_f.quests : a_f.icons;
             const bool  beam = a_f.hover < 0 && a_f.hoverBeam >= 0;
-            if (a_f.hoverName.empty() || !font || (!beam && (a_f.hover < 0 || static_cast<std::size_t>(a_f.hover) >= list.size()))) {
+            if (a_f.hoverName.empty() || (!beam && (a_f.hover < 0 || static_cast<std::size_t>(a_f.hover) >= list.size()))) {
                 return;
             }
             const float ix = beam ? a_f.hoverX + 6.0f * a_k : list[a_f.hover].x, iy = beam ? a_f.hoverY - 14.0f * a_k : list[a_f.hover].y;
-            const float base = ImGui::GetFontSize();
+            const float base = kTextBase;
             const float size = 28.0f * a_k;
-            const auto  ts = ImGui::CalcTextSize(a_f.hoverName.c_str());
+            const auto  ts = TextSize(a_f.hoverName.c_str());
             const float kk = base > 0.0f ? size / base : 1.0f;
-            const V2    at{ ix + 17.0f * a_k * Settings::Map().iconSize, iy - ts.y * kk * 0.5f };
-            D::AddText(a_dl, font, size, V2{ at.x + 2.0f * a_k, at.y + 2.0f * a_k }, Rgb(0, 0, 0, 220), a_f.hoverName.c_str());
-            D::AddText(a_dl, font, size, at, Rgb(245, 243, 236), a_f.hoverName.c_str());
+            float       nx = ix + 17.0f * a_k * Settings::Map().iconSize;
+            if (a_f.padRing) {
+                nx = std::max(nx, a_f.cursorX + (kRingRadius * 1.6f + 4.0f) * a_k);  // clear of the ring
+            }
+            const V2    at{ nx, iy - ts.y * kk * 0.5f };
+            a_c.Text(size, V2{ at.x + 2.0f * a_k, at.y + 2.0f * a_k }, Rgb(0, 0, 0, 220), a_f.hoverName);
+            a_c.Text(size, at, Rgb(245, 243, 236), a_f.hoverName);
+            if (a_f.hoverFav != 0 || a_f.hoverTele != 0) {
+                // under it, what its key does
+                using S = Lang::S;
+                const auto& s = Settings::Map();
+                const bool  tele = a_f.hoverTele != 0;
+                const bool  dull = tele ? a_f.hoverTele == 3 : a_f.hoverFav == 3;  // no key: why not
+                const auto  key = tele ? (padInUse ? Settings::BindName(s.teleKeyPad, s.teleModPad) : Settings::BindName(s.teleKey, s.teleMod)) :
+                                         (padInUse ? Settings::BindName(s.favKeyPad, s.favModPad) : Settings::BindName(s.favKey, s.favMod));
+                const auto  what = Lang::T(tele ? (a_f.hoverTele == 3 ? S::TeleportNot : a_f.hoverTele == 2 ? S::TeleportSure : S::TeleportDo) :
+                                                  (a_f.hoverFav == 3 ? S::FavSeveral : a_f.hoverFav == 1 ? S::FavAdd : S::FavRemove));
+                const auto  line = dull ? std::string(what) : std::format("{}  {}", key, what);
+                const float lineSize = 19.0f * a_k;
+                const V2    under{ at.x, at.y + ts.y * kk * 0.94f };
+                const auto& c = s.look.favColor;
+                a_c.Text(lineSize, V2{ under.x + 1.5f * a_k, under.y + 1.5f * a_k }, Rgb(0, 0, 0, 220), line);
+                a_c.Text(lineSize, under, dull ? Rgb(190, 186, 176) : Rgb(static_cast<int>(c[0] * 255.0f), static_cast<int>(c[1] * 255.0f), static_cast<int>(c[2] * 255.0f)), line);
+            }
         }
 
-        // the local map drawn inside the map menu's own drawing (main thread), before the cursor menu: the game's
-        // cursor over it. When that cannot draw, the HUD element draws it with ImGui instead
-        std::atomic<std::int64_t> localDrawnAt = 0;  // steady clock ticks of the last time it was drawn there
-
-        std::int64_t Ticks()
+        // the size of what the game draws to: the menus' own pixels
+        void TakeScreen()
         {
-            return std::chrono::steady_clock::now().time_since_epoch().count();
+            const auto size = RE::BSGraphics::Renderer::GetScreenSize();
+            if (size.width > 0 && size.height > 0) {
+                screenW = static_cast<float>(size.width);
+                screenH = static_cast<float>(size.height);
+            }
         }
 
-        bool DrawnInMenu()
+        // the local map, inside its menu's own drawing: before the cursor menu, the game's cursor over it
+        void DrawLocalMenu()
         {
-            return Ticks() - localDrawnAt.load() < std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(250)).count();
-        }
-
-        void DrawLocalInMenu()
-        {
-            Frame f;
+            const Timed timed{ &MapMesh::NoteDraw, true };
+            std::shared_ptr<const Frame> held;
             {
                 std::scoped_lock lock(frameLock);
-                f = localFrame;
+                held = localFrame;
             }
-            const float w = screenW, h = screenH;
-            if (!f.has || w <= 0.0f || h <= 0.0f) {
+            const auto  ui = RE::UI::GetSingleton();
+            const float w = screenW, h = screenH, k = h / 1080.0f;
+            if (!held || !held->has || w <= 0.0f || h <= 0.0f || !ui || !ui->IsShowingMenus()) {
                 return;
             }
-            Overlay::Sprites sprites;
-            DrawLocal(sprites, f, h / 1080.0f);
-            const float clip[4]{ f.mx0, f.my0, f.mx1, f.my1 };
-            if (Overlay::Draw(sprites.batches, w, h, clip)) {
-                localDrawnAt = Ticks();
-            }
+            const auto&             f = *held;
+            static Overlay::Sprites sprites;
+            sprites.Clear();
+            StepLegend();
+            sprites.Clip({ f.mx0, f.my0 }, { f.mx1, f.my1 });
+            DrawLocal(sprites, f, k);
+            sprites.Unclip();
+            DrawCompass(sprites, f, k);
+            DrawTitle(sprites, f, k);
+            DrawHint(sprites, f, k);
+            DrawLegendNames(sprites, f, k);
+            DrawHoverName(sprites, f, k);
+            DrawPerf(sprites, k);
+            Overlay::Draw(sprites.batches, w, h, Settings::Map().debugLog ? &MapMesh::NoteGpu : nullptr, true);
         }
 
-        // the HUD element
-        void __stdcall Draw()
+        // the minimap, right after the HUD's own movie: every other menu lies over it
+        void DrawHud()
         {
-            const auto io = ImGui::GetIO();
-            const auto ui = RE::UI::GetSingleton();
-            if (!io || !ui) {
+            const auto  ui = RE::UI::GetSingleton();
+            const float w = screenW, h = screenH, k = h / 1080.0f;
+            if (!ui || w <= 0.0f || h <= 0.0f || LocalMenuOpen() || ui->GameIsPaused() || menuOver || !ui->IsShowingMenus()) {
                 return;
             }
-            screenW = io->DisplaySize.x;
-            screenH = io->DisplaySize.y;
-            const float k = io->DisplaySize.y / 1080.0f;
-            // the background layer: under every window (SMF) and other HUD elements
-            const auto dl = ImGui::GetBackgroundDrawList();
-            Frame      f;
+            const Timed timed{ &MapMesh::NoteDraw, false };
+            std::shared_ptr<const Frame> held;
             {
                 std::scoped_lock lock(frameLock);
-                f = ui->IsMenuOpen(kLocalMenu) && localFrame.has ? localFrame : frame;
+                held = frame;
             }
-            if (f.has && f.local) {
-                if (!ui->IsShowingMenus()) {
-                    return;
-                }
-                if (!DrawnInMenu()) {
-                    // the map menu's drawing did not take it: all of it here, with a cursor of our own over it
-                    ImGuiCanvas canvas(dl);
-                    DrawLocal(canvas, f, k);
-                    if (!f.padCursor && f.cursorX >= 0.0f && f.cursorY >= 0.0f && f.cursorY < f.my1) {
-                        using V2 = ImGui::ImVec2;
-                        const float s = 22.0f * k;
-                        const V2    tip{ f.cursorX, f.cursorY }, left{ f.cursorX, f.cursorY + s }, right{ f.cursorX + s * 0.72f, f.cursorY + s * 0.72f };
-                        ImGui::ImDrawListManager::AddTriangleFilled(dl, tip, left, right, Rgb(235, 230, 215));
-                        ImGui::ImDrawListManager::AddTriangle(dl, tip, left, right, Rgb(20, 18, 15), 1.5f * k);
-                    }
-                }
-                DrawCompass(dl, f, k);
-                DrawTitle(dl, f, k);
-                DrawHint(dl, f, k);
-                DrawLegendNames(dl, f, k);
-                DrawHoverName(dl, f, k);
-                DrawPerf(dl, k);
-                return;
+            static Overlay::Sprites sprites;  // its room kept from frame to frame
+            sprites.Clear();
+            if (held && held->has) {
+                const auto& f = *held;
+                DrawMinimap(sprites, f, k);
+                const MapMesh::TaskTimer putTogether{ MapMesh::Task::kSprites };
+                DrawCompass(sprites, f, k);
+                DrawZoneName(sprites, f, k);
             }
-            if (ui->GameIsPaused() || menuOver || !ui->IsShowingMenus()) {
-                return;
+            {
+                const MapMesh::TaskTimer putTogether{ MapMesh::Task::kSprites };
+                DrawPerf(sprites, k);
             }
-            if (f.has) {
-                DrawMinimap(dl, f, k);
-                DrawCompass(dl, f, k);
-                DrawZoneName(dl, f, k);
+            const MapMesh::TaskTimer sending{ MapMesh::Task::kSend };
+            static int missed = 0;  // in a row (the shaders take a moment to compile)
+            missed = Overlay::Draw(sprites.batches, w, h, Settings::Map().debugLog ? &MapMesh::NoteGpu : nullptr) ? 0 : missed + 1;
+            if (missed == 600) {
+                logger::warn("minimap: the HUD gives nothing to draw to - it cannot show");
             }
-            DrawPerf(dl, k);
         }
 
         // the journal's quest list: its Miscellaneous entry (made by the journal itself, no form: "$MISCELLANEOUS")
@@ -3309,7 +4541,7 @@ namespace MiniMap
                 if (active.GetBool() != Fog::MiscShown()) {
                     logger::info("journal: Miscellaneous set {}", active.GetBool() ? "active" : "inactive");
                     Fog::NoteMiscShown(active.GetBool());
-                    sinceStatics = kStaticEvery;  // the quests looked at again at once
+                    sinceQuests = kStaticEvery;  // the quests looked at again at once
                 }
                 return;
             }
@@ -3324,6 +4556,17 @@ namespace MiniMap
             {
                 func(a_this, a_interval, a_currentTime);
                 Update();
+            }
+            static inline REL::Relocation<decltype(thunk)> func;
+        };
+
+        // HUDMenu::PostDisplay: the HUD's movie drawn, ours over it
+        struct HudDisplayHook
+        {
+            static void thunk(RE::HUDMenu* a_this)
+            {
+                func(a_this);
+                DrawHud();
             }
             static inline REL::Relocation<decltype(thunk)> func;
         };
@@ -3382,7 +4625,7 @@ namespace MiniMap
             static RE::IMenu* Create() { return new LocalMenu(); }
 
             void AdvanceMovie(float, std::uint32_t) override { UpdateLocal(); }
-            void PostDisplay() override { DrawLocalInMenu(); }
+            void PostDisplay() override { DrawLocalMenu(); }
 
             RE::UI_MESSAGE_RESULTS ProcessMessage(RE::UIMessage& a_message) override
             {
@@ -3547,10 +4790,24 @@ namespace MiniMap
                     }
                     NoteHeld(button);
                     const auto code = Code(button);
+                    const bool typing = button->IsDown() && button->GetDevice() == RE::INPUT_DEVICE::kKeyboard && Typing();
+                    if (button->IsDown() && !mapTouched && !typing) {
+                        const auto ui = RE::UI::GetSingleton();
+                        mapTouched = ui && ui->IsMenuOpen(RE::MapMenu::MENU_NAME);
+                    }
                     if (button->GetDevice() == RE::INPUT_DEVICE::kKeyboard) {
                         if (const int pan = PanKey(button->GetIDCode()); pan >= 0) {
-                            panKeys[pan] = local.open && button->IsPressed();
+                            panKeys[pan] = local.open && button->IsPressed() && (panKeys[pan] || !typing);
                         }
+                    }
+                    if (typing) {
+                        continue;  // a letter, not a key of ours
+                    }
+                    if (local.open && !captureSlot && button->IsDown() && code != 0) {
+                        const auto pressed = [&](std::uint32_t a_key, std::uint32_t a_mod) { return code == a_key && (a_mod == 0 || Held(a_mod)); };
+                        markAsked = markAsked || pressed(s.markKey, s.markMod) || pressed(s.markKeyPad, s.markModPad);
+                        teleAsked = teleAsked || (s.teleport && (pressed(s.teleKey, s.teleMod) || pressed(s.teleKeyPad, s.teleModPad)));
+                        favAsked = favAsked || pressed(s.favKey, s.favMod) || pressed(s.favKeyPad, s.favModPad);
                     }
                     // the local map: its rotate key held turns it, R puts it back
                     if (code == kRotateKey) {
@@ -3712,6 +4969,37 @@ namespace MiniMap
             }
         };
 
+        // something taken out of a container or off a body without its menu (QuickLoot and the like move the things
+        // themselves): looked into, whatever was left in it
+        class TakenSink final : public RE::BSTEventSink<RE::TESContainerChangedEvent>
+        {
+        public:
+            static TakenSink* GetSingleton()
+            {
+                static TakenSink sink;
+                return &sink;
+            }
+
+            RE::BSEventNotifyControl ProcessEvent(const RE::TESContainerChangedEvent* a_event, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override
+            {
+                constexpr RE::FormID kPlayer = 0x14;
+                if (!a_event || a_event->newContainer != kPlayer || !a_event->oldContainer || a_event->oldContainer == kPlayer || !Settings::Map().takenIsSearched) {
+                    return RE::BSEventNotifyControl::kContinue;
+                }
+                const auto ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(a_event->oldContainer);
+                const auto base = ref ? ref->GetBaseObject() : nullptr;
+                if (const auto actor = ref ? ref->As<RE::Actor>() : nullptr) {
+                    if (actor->IsDead()) {  // not a purse picked, a follower's things handed over
+                        std::scoped_lock lock(bodyLock);
+                        lookedInto.insert(ref->GetFormID());
+                    }
+                } else if (base && base->Is(RE::FormType::Container)) {
+                    Fog::NoteSearched(ref->GetFormID());
+                }
+                return RE::BSEventNotifyControl::kContinue;
+            }
+        };
+
         class MenuSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
         {
         public:
@@ -3724,7 +5012,7 @@ namespace MiniMap
             RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
             {
                 if (a_event && a_event->menuName == RE::MapMenu::MENU_NAME && !a_event->opening) {
-                    mapSawWorld = false;  // opened again: from its first frame
+                    mapSawWorld = mapTouched = mapTurned = false;  // opened again: from its first frame
                 }
                 if (a_event && a_event->menuName == RE::ContainerMenu::MENU_NAME) {
                     const auto ref = RE::TESObjectREFR::LookupByHandle(RE::ContainerMenu::GetTargetRefHandle());
@@ -3751,11 +5039,7 @@ namespace MiniMap
         }
         if (const auto events = RE::ScriptEventSourceHolder::GetSingleton()) {
             events->AddEventSink<RE::TESActivateEvent>(PickSink::GetSingleton());
-        }
-        if (SKSEMenuFramework::IsInstalled()) {
-            SKSEMenuFramework::AddHudElement(Draw);
-        } else {
-            logger::error("SKSE Menu Framework not found: the map cannot be drawn");
+            events->AddEventSink<RE::TESContainerChangedEvent>(TakenSink::GetSingleton());
         }
     }
 
@@ -3763,6 +5047,7 @@ namespace MiniMap
     {
         REL::Relocation<std::uintptr_t> hud{ RE::VTABLE_HUDMenu[0] };
         HudAdvanceHook::func = hud.write_vfunc(0x5, HudAdvanceHook::thunk);
+        HudDisplayHook::func = hud.write_vfunc(0x6, HudDisplayHook::thunk);
         REL::Relocation<std::uintptr_t> controls{ RE::VTABLE_PlayerControls[0] };
         ControlsHook::func = controls.write_vfunc(0x1, ControlsHook::thunk);
         REL::Relocation<std::uintptr_t> map{ RE::VTABLE_MapMenu[0] };
@@ -3856,9 +5141,20 @@ namespace MiniMap
         return MapModForms().off != nullptr;
     }
 
+    std::optional<std::string> PerkName(std::string_view a_id)
+    {
+        const auto form = Forms::Find(Forms::Trim(a_id));
+        const auto perk = form ? form->As<RE::BGSPerk>() : nullptr;
+        if (!perk) {
+            return std::nullopt;
+        }
+        const char* name = perk->GetName();
+        return name && *name ? std::string(name) : std::format("{:08X}", perk->GetFormID());
+    }
+
     std::optional<std::string> ItemName(std::string_view a_id)
     {
-        const auto found = FindItem(Trim(a_id));
+        const auto found = FindItem(Forms::Trim(a_id));
         if (!found) {
             return std::nullopt;
         }

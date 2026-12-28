@@ -29,6 +29,7 @@ target("DetailedMiniMap")
     add_includedirs("src", "extern")
     set_pcxxheader("src/pch.h")
     add_defines("NOMINMAX")
+    add_syslinks("gdi32")  -- the letters (Fonts.cpp)
     -- CommonLib headers: nameless structs, zero-sized arrays, macro redefinitions
     add_cxxflags("cl::/wd4200", "cl::/wd4201", "cl::/wd4005")
 

@@ -3,7 +3,7 @@
 #include "Canvas.h"
 
 // Map icons: Data/Textures/DetailedMiniMap/icons/<style>/<file>.dds, a folder a style (made by tools/MakeIcons.java:
-// Default and Vanilla; replaceable, or a new folder for a new style - square DDS of any size). A file missing everywhere
+// Vanilla; replaceable, or a new folder for a new style - square DDS of any size). A file missing everywhere
 // falls back to a badge with a Font Awesome glyph (where the canvas has the font).
 // Render thread (the main thread inside the map menu).
 namespace Icons
@@ -34,15 +34,57 @@ namespace Icons
         kAnimalPart,   // a thing to harvest that is no plant: tusks, antlers, horns, feathers, scales (Dynamic Things and the like)
         kFish,         // a fish: swimming in a river (a critter), or one to catch
         kCritter,      // butterflies, moths, dragonflies, torchbugs
+        kBook,         // books, spell tomes
+        kNote,         // notes, letters, recipes, maps
+        kDrink,        // wine, mead, ale
+        kScroll,
+        kKey,          // keys, lockpicks
+        kSoulGem,
+        kValuable,     // gold, gems, jewellery
+        kMaterial,     // ore, ingots, hides, leather, firewood
+        kAmmo,         // arrows, bolts
+        kLever,        // levers, chains, bars, buttons, valves
+        kTrap,         // traps, pressure plates
+        kPuzzle,       // turning pillars, claw doors
+        kCraft,        // forges, workbenches, alchemy and enchanting tables, cooking pots
+        kBed,
+        kShrine,       // shrines, standing stones, word walls
+        kGather,       // clay, quarried stone, wood chopping blocks, beehives
+        kPortal,       // ways that are no door: portals, waygates, Apocrypha's books
+        kTable,        // tables, the war's and other maps on them
+        kSeat,         // chairs, benches, thrones
+        kFishing,      // the fishing spots (the Fishing creation)
+        kDig,          // Legacy of the Dragonborn: excavation sites, caches
         kTotal
     };
     inline constexpr std::size_t kCount = static_cast<std::size_t>(Kind::kTotal);
+    // ...past them the player's own categories (Categories.h): kinds as any other
+    inline constexpr std::size_t kOwnMost = 20;
+    inline constexpr std::size_t kMost = kCount + kOwnMost;
+
+    // the kinds as the legend and the menu list them
+    enum class Group : std::uint8_t
+    {
+        kPeople,
+        kItems,
+        kPlaces,
+        kNature,
+        kQuests,
+        kOwn,  // the player's own categories: empty without any (not listed then)
+        kTotal
+    };
+    inline constexpr std::size_t kGroups = static_cast<std::size_t>(Group::kTotal);
+
+    std::span<const Kind> Of(Group a_group);
+    const char*           Name(Group a_group);
+    bool                  Item(Kind a_kind);  // of the items' group
+    bool                  Nature(Kind a_kind);
 
     const char* Name(Kind a_kind);  // for the menu, in its language
     const char* File(Kind a_kind);  // the texture's file name without .dds; also the ini key suffix
 
     // the styles: every folder of Data/Textures/DetailedMiniMap/icons (a new folder with its own <file>.dds is a new
-    // style; a picture it lacks comes from Default)
+    // style; a picture it lacks comes from Vanilla)
     std::vector<std::string> Styles();
     void                     UseStyle(const std::string& a_style);
 
@@ -59,4 +101,8 @@ namespace Icons
     // the character: its badge (icons/player.dds) upright, a pointer on the rim turned to a_angle (radians, 0 = up,
     // clockwise on the screen)
     void DrawPlayer(Canvas& a_canvas, float a_x, float a_y, float a_size, float a_angle, float a_alpha = 1.0f);
+
+    // the gamepad's cursor on the local map (icons/cursor.dds, cursoron.dds), a_radius its ring's; a_on 0..1: how far it
+    // has gone over to the look it has with an icon under it
+    void DrawCursor(Canvas& a_canvas, float a_x, float a_y, float a_radius, float a_on);
 }

@@ -1,7 +1,6 @@
-// Makes the map icons: dist/Textures/DetailedMiniMap/icons/<style>/<name>.dds (128 x 128 BGRA, full mip chain), two
-// styles: Default (a dark round badge, a coloured rim) and Vanilla (a parchment-white silhouette in a dark outline, as
-// the game's map markers), each with a Font Awesome 6 Free Solid glyph (the font SKSE Menu Framework ships; icons
-// CC BY 4.0, fontawesome.com) or, for the weapon, a drawn sword.
+// Makes the map icons: dist/Textures/DetailedMiniMap/icons/Vanilla/<name>.dds (128 x 128 BGRA, full mip chain): a
+// parchment-white silhouette in a dark outline, as the game's map markers - a Font Awesome 6 Free Solid glyph (the font SKSE
+// Menu Framework ships; icons CC BY 4.0, fontawesome.com) or a drawn shape (the weapon, soul gem, arrow, lever).
 //   java tools/MakeIcons.java "<path to fa-solid-900.ttf>" dist [<folder for PNG previews>]
 // Any of the files can be replaced by an own DDS of any size (square, transparent background); a new folder next to
 // these is a new style the menu offers.
@@ -41,6 +40,28 @@ public class MakeIcons {
         new Icon("animalpart", 0xF5D7, 225, 200, 170),
         new Icon("fish", 0xF578, 90, 180, 230),
         new Icon("critter", 0xF188, 200, 220, 120),
+        new Icon("book", 0xF02D, 196, 140, 92),
+        new Icon("note", 0xF15C, 226, 212, 170),
+        new Icon("drink", 0xF72F, 176, 78, 104),
+        new Icon("scroll", 0xF70E, 120, 170, 235),
+        new Icon("key", 0xF084, 240, 205, 110),
+        new Icon("soulgem", -2, 165, 110, 235),
+        new Icon("valuable", 0xF70B, 250, 215, 95),
+        new Icon("material", 0xE4E6, 205, 130, 85),
+        new Icon("ammo", -3, 190, 205, 190),
+        new Icon("lever", -4, 235, 140, 70),
+        new Icon("trap", 0xF071, 235, 85, 60),
+        new Icon("puzzle", 0xF12E, 120, 210, 190),
+        new Icon("craft", 0xF6E3, 215, 165, 110),
+        new Icon("bed", 0xF236, 150, 170, 225),
+        new Icon("shrine", 0xF5A6, 150, 225, 245),
+        new Icon("gather", 0xE589, 175, 200, 95),
+        new Icon("portal", 0xF751, 175, 120, 250),
+        new Icon("table", -5, 200, 160, 115),
+        new Icon("seat", 0xF6C0, 185, 175, 140),
+        new Icon("fishing", -6, 95, 195, 215),
+        new Icon("dig", 0xF85E, 235, 190, 120),
+        new Icon("custom", 0xF005, 255, 255, 255),  // the player's own categories: tinted with their colour
         new Icon("player", 0xF007, 255, 210, 90),  // the character (drawn upright; the map adds a pointer on its rim)
     };
     static final int S = 128;
@@ -48,7 +69,7 @@ public class MakeIcons {
     public static void main(String[] a) throws Exception {
         Font fa = Font.createFont(Font.TRUETYPE_FONT, new File(a[0]));
         Path icons = Paths.get(a[1], "Textures", "DetailedMiniMap", "icons");
-        for (String style : new String[] { "Default", "Vanilla" }) {
+        for (String style : new String[] { "Vanilla" }) {
             Path out = icons.resolve(style);
             Files.createDirectories(out);
             for (Icon icon : ICONS) {
@@ -56,14 +77,10 @@ public class MakeIcons {
                 Graphics2D g = img.createGraphics();
                 g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
-                Shape shape = icon.glyph != 0 ?
+                Shape shape = icon.glyph < 0 ? drawn(icon.glyph) : icon.glyph != 0 ?
                     fa.deriveFont(100f).createGlyphVector(g.getFontRenderContext(), new String(Character.toChars(icon.glyph))).getOutline() :
                     sword();
-                if (style.equals("Default")) {
-                    badge(g, icon, shape);
-                } else {
-                    vanilla(g, icon, shape);
-                }
+                vanilla(g, icon, shape);
                 g.dispose();
                 writeDds(img, out.resolve(icon.name + ".dds"));
                 if (a.length > 2) {  // previews
@@ -72,52 +89,96 @@ public class MakeIcons {
                 }
                 System.out.println(out.resolve(icon.name + ".dds"));
             }
-            BufferedImage arrow = pointer(style.equals("Vanilla"));
+            BufferedImage arrow = pointer();
             writeDds(arrow, out.resolve("pointer.dds"));
             if (a.length > 2) {
                 javax.imageio.ImageIO.write(arrow, "png", Paths.get(a[2], style, "pointer.png").toFile());
             }
             System.out.println(out.resolve("pointer.dds"));
+            for (boolean on : new boolean[] { false, true }) {
+                String name = on ? "cursoron" : "cursor";
+                BufferedImage ring = cursor(on);
+                writeDds(ring, out.resolve(name + ".dds"));
+                if (a.length > 2) {
+                    javax.imageio.ImageIO.write(ring, "png", Paths.get(a[2], style, name + ".png").toFile());
+                }
+                System.out.println(out.resolve(name + ".dds"));
+            }
         }
     }
 
-    // the character's pointer: an arrowhead pointing up, turned by the map where the character faces. The texture's
-    // middle is the character; it reaches 2.1 badge radii either side (Icons.cpp kPointerSpan), the badge drawn over
-    // its middle - the tip stands out above it, the wings either side of it
-    static BufferedImage pointer(boolean vanilla) {
+    // the character's pointer, pointing up, turned by the map where the character faces. The texture's middle is the
+    // character; it reaches 2.1 badge radii either side (Icons.cpp kPointerSpan), the character's icon drawn over it.
+    // A parchment spearhead, its barbs swept back round the figure. The dark round them lies evenly: it turns with the pointer
+    static BufferedImage pointer() {
         BufferedImage img = new BufferedImage(S, S, BufferedImage.TYPE_INT_ARGB);
         Graphics2D g = img.createGraphics();
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
-        double c = S / 2.0, r = c / 2.1;   // the badge's radius in this texture (room left round the arrow for its shadow)
-        Path2D head = new Path2D.Double();
-        head.moveTo(c, c - r * 1.70);                // the tip
-        head.lineTo(c + r * 0.62, c - r * 0.92);     // the right wing (clear of the badge)
-        head.lineTo(c, c - r * 1.14);                // the notch
-        head.lineTo(c - r * 0.62, c - r * 0.92);     // the left wing
+        double c = S / 2.0, r = c / 2.1;   // the badge's radius in this texture
+        Path2D head = new Path2D.Double(), half = new Path2D.Double();  // the whole, its right (shaded) half
+        {
+            double tip = c - r * 1.90, notch = c - r * 1.16, bx = r * 1.06, by = c - r * 0.42;
+            head.moveTo(c, tip);
+            head.quadTo(c + r * 0.66, c - r * 1.24, c + bx, by);              // the right edge, out to the barb
+            head.quadTo(c + r * 0.52, c - r * 0.98, c, notch);               // back round the figure
+            head.quadTo(c - r * 0.52, c - r * 0.98, c - bx, by);
+            head.quadTo(c - r * 0.66, c - r * 1.24, c, tip);
+            half.moveTo(c, tip);
+            half.quadTo(c + r * 0.66, c - r * 1.24, c + bx, by);
+            half.quadTo(c + r * 0.52, c - r * 0.98, c, notch);
+        }
         head.closePath();
-        BasicStroke edge = new BasicStroke(vanilla ? 9f : 7f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
-        // a soft shadow down right
-        Shape shadow = AffineTransform.getTranslateInstance(3, 4).createTransformedShape(head);
-        g.setColor(new Color(0, 0, 0, 90));
-        g.fill(edge.createStrokedShape(shadow));
-        g.fill(shadow);
-        // the outline, then the arrowhead lit from the top left
-        g.setColor(vanilla ? new Color(24, 20, 14, 240) : new Color(18, 13, 6, 245));
-        g.fill(edge.createStrokedShape(head));
-        Rectangle2D b = head.getBounds2D();
-        g.setPaint(vanilla ?
-            new GradientPaint((float) b.getMinX(), (float) b.getMinY(), new Color(248, 242, 226), (float) b.getMaxX(), (float) b.getMaxY(), new Color(196, 184, 156)) :
-            new GradientPaint((float) b.getMinX(), (float) b.getMinY(), new Color(255, 228, 130), (float) b.getMaxX(), (float) b.getMaxY(), new Color(205, 140, 36)));
+        half.closePath();
+        for (int i = 3; i > 0; i--) {  // a soft dark round it
+            g.setColor(new Color(0, 0, 0, 34));
+            g.fill(new BasicStroke(5f + 3f * i, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND).createStrokedShape(head));
+        }
+        g.setColor(new Color(24, 20, 14, 245));
+        g.fill(new BasicStroke(7f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND).createStrokedShape(head));
+        float top = (float) (c - r * 1.9), low = (float) (c + r * (-0.4));
+        g.setPaint(new GradientPaint(0, top, new Color(252, 246, 230), 0, low, new Color(206, 193, 162)));
         g.fill(head);
-        // a ridge down its middle: the lit half and the shaded half of a faceted head
-        Path2D shade = new Path2D.Double();
-        shade.moveTo(c, c - r * 1.70);
-        shade.lineTo(c + r * 0.62, c - r * 0.92);
-        shade.lineTo(c, c - r * 1.14);
-        shade.closePath();
-        g.setColor(new Color(0, 0, 0, vanilla ? 40 : 55));
-        g.fill(shade);
+        g.setColor(new Color(60, 46, 26, 95));
+        g.fill(half);  // two facets
+        g.dispose();
+        return img;
+    }
+
+    // the gamepad's cursor on the local map: a ring with four points on it, a dot in its middle; over an icon ("on") gold,
+    // glowing, its middle left free for the icon. The ring's radius is half the texture / 1.6 (Icons.cpp kCursorSpan)
+    static BufferedImage cursor(boolean on) {
+        BufferedImage img = new BufferedImage(S, S, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = img.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+        double c = S / 2.0, r = c / 1.6;
+        Area shape = new Area(new BasicStroke(6.5f).createStrokedShape(new Ellipse2D.Double(c - r, c - r, 2 * r, 2 * r)));
+        for (int i = 0; i < 4; i++) {
+            // a slender point across the ring: long outwards, short inwards
+            Path2D point = new Path2D.Double();
+            point.moveTo(c, c - r - 15);
+            point.lineTo(c + 6.5, c - r);
+            point.lineTo(c, c - r + 11);
+            point.lineTo(c - 6.5, c - r);
+            point.closePath();
+            shape.add(new Area(AffineTransform.getRotateInstance(i * Math.PI / 2, c, c).createTransformedShape(point)));
+        }
+        if (!on) {
+            shape.add(new Area(new Ellipse2D.Double(c - 4.5, c - 4.5, 9, 9)));
+        } else {
+            for (int w = 26; w >= 8; w -= 3) {  // the glow, thicker towards the ring
+                g.setColor(new Color(255, 196, 70, 16));
+                g.setStroke(new BasicStroke(w));
+                g.draw(new Ellipse2D.Double(c - r, c - r, 2 * r, 2 * r));
+            }
+        }
+        g.setColor(new Color(24, 20, 14, 225));  // a dark edge: seen on any ground
+        g.fill(new BasicStroke(6.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND).createStrokedShape(shape));
+        Color top = on ? new Color(255, 232, 140) : new Color(250, 245, 230);
+        Color bottom = on ? new Color(236, 168, 48) : new Color(206, 194, 166);
+        g.setPaint(new GradientPaint(0, (float) (c - r), top, 0, (float) (c + r), bottom));
+        g.fill(shape);
         g.dispose();
         return img;
     }
@@ -136,19 +197,6 @@ public class MakeIcons {
         return t.createTransformedShape(a_shape);
     }
 
-    // Default: a dark round badge, a coloured rim, the glyph in the kind's colour
-    static void badge(Graphics2D g, Icon icon, Shape shape) {
-        Color col = new Color(icon.r, icon.g, icon.b);
-        double ring = 9, r = S / 2.0 - ring / 2 - 1;
-        g.setColor(new Color(10, 12, 18, 215));
-        g.fill(new Ellipse2D.Double(S / 2.0 - r, S / 2.0 - r, 2 * r, 2 * r));
-        g.setColor(col);
-        g.setStroke(new BasicStroke((float) ring));
-        g.draw(new Ellipse2D.Double(S / 2.0 - r, S / 2.0 - r, 2 * r, 2 * r));
-        g.setColor(col);
-        g.fill(place(shape, 64, (r - ring / 2) * 0.80));
-    }
-
     // Vanilla: as the game's own map markers - no badge, a parchment-white silhouette (the kind's colour only a
     // hint of it), a dark ink outline and a soft shadow under it
     static void vanilla(Graphics2D g, Icon icon, Shape shape) {
@@ -164,6 +212,57 @@ public class MakeIcons {
         g.fill(edge.createStrokedShape(s));
         g.setColor(col);
         g.fill(s);
+    }
+
+    // the shapes the font lacks: a soul gem (a long cut crystal), an arrow, a lever on its base
+    static Shape drawn(int which) {
+        Area a = new Area();
+        BasicStroke thick = new BasicStroke(9, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND), gap = new BasicStroke(3.4f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER);
+        if (which == -2) {
+            Path2D p = new Path2D.Double();
+            double[][] at = { { 0, -46 }, { 21, -22 }, { 21, 20 }, { 0, 46 }, { -21, 20 }, { -21, -22 } };
+            for (int i = 0; i < 6; i++) {
+                if (i == 0) p.moveTo(at[i][0], at[i][1]); else p.lineTo(at[i][0], at[i][1]);
+            }
+            p.closePath();
+            a.add(new Area(p));
+            for (double[] l : new double[][] { { -21, -22, 0, -12 }, { 21, -22, 0, -12 }, { 0, -12, 0, 46 } }) {
+                a.subtract(new Area(gap.createStrokedShape(new Line2D.Double(l[0], l[1], l[2], l[3]))));  // its facets
+            }
+        } else if (which == -3) {
+            a.add(new Area(new BasicStroke(7, BasicStroke.CAP_BUTT, BasicStroke.JOIN_ROUND).createStrokedShape(new Line2D.Double(-30, 30, 26, -26))));
+            Path2D head = new Path2D.Double();
+            head.moveTo(44, -44); head.lineTo(33, -9); head.lineTo(9, -33); head.closePath();
+            a.add(new Area(head));
+            for (int i = 0; i < 3; i++) {  // the feathers
+                double x = -22 - i * 9, y = 22 + i * 9;
+                a.add(new Area(new BasicStroke(5.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND).createStrokedShape(new Line2D.Double(x, y, x - 13, y))));
+                a.add(new Area(new BasicStroke(5.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND).createStrokedShape(new Line2D.Double(x, y, x, y + 13))));
+            }
+        } else if (which == -5) {  // a table
+            a.add(new Area(new RoundRectangle2D.Double(-46, -24, 92, 15, 8, 8)));
+            a.add(new Area(new Rectangle2D.Double(-36, -14, 11, 46)));
+            a.add(new Area(new Rectangle2D.Double(25, -14, 11, 46)));
+            a.add(new Area(new Rectangle2D.Double(-30, 6, 60, 8)));
+        } else if (which == -6) {  // a hook on its line
+            Path2D p = new Path2D.Double();
+            p.moveTo(10, -26);
+            p.lineTo(10, 16);
+            p.curveTo(10, 46, -32, 46, -32, 14);
+            a.add(new Area(thick.createStrokedShape(p)));
+            Path2D barb = new Path2D.Double();
+            barb.moveTo(-34, -6); barb.lineTo(-10, 16); barb.lineTo(-36, 20); barb.closePath();
+            a.add(new Area(barb));
+            Area eye = new Area(new Ellipse2D.Double(-1, -46, 22, 22));
+            eye.subtract(new Area(new Ellipse2D.Double(5.5, -39.5, 9, 9)));
+            a.add(eye);
+        } else {
+            a.add(new Area(new RoundRectangle2D.Double(-38, 20, 76, 20, 10, 10)));
+            a.add(new Area(new Arc2D.Double(-22, 4, 44, 40, 0, 180, Arc2D.CHORD)));
+            a.add(new Area(thick.createStrokedShape(new Line2D.Double(0, 14, 24, -28))));
+            a.add(new Area(new Ellipse2D.Double(14, -48, 28, 28)));
+        }
+        return a;
     }
 
     // a sword along the diagonal, point up right, as one outline (centred like a glyph)

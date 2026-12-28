@@ -1,6 +1,7 @@
 #include "Fog.h"
 
 #include "Settings.h"
+#include "Trail.h"
 
 namespace Fog
 {
@@ -193,6 +194,7 @@ namespace Fog
                     logger::error("co-save: the containers looked into could not be written");
                 }
             }
+            Trail::Save(a_intfc);
             const std::uint8_t misc = miscShown ? 1 : 0;
             if (!a_intfc->OpenRecord(kMiscRecord, 1) || !a_intfc->WriteRecordData(misc)) {
                 logger::error("co-save: the journal's Miscellaneous state could not be written");
@@ -208,6 +210,7 @@ namespace Fog
             ++generation;
             miscShown = true;
             searched.clear();
+            Trail::Revert();
             std::uint32_t type = 0, ver = 0, length = 0;
             std::size_t   loaded = 0;
             while (a_intfc->GetNextRecordInfo(type, ver, length)) {
@@ -223,6 +226,10 @@ namespace Fog
                             searched[id] = day;
                         }
                     }
+                    continue;
+                }
+                if (type == Trail::kRecord) {
+                    Trail::Load(a_intfc, ver, length);
                     continue;
                 }
                 if (type == kMiscRecord && length >= 1) {
@@ -271,6 +278,7 @@ namespace Fog
 
         void OnRevert(SKSE::SerializationInterface*)
         {
+            Trail::Revert();
             std::scoped_lock guard(lock);
             miscShown = true;
             searched.clear();

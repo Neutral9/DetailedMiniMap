@@ -1,0 +1,43 @@
+// Categories of your own for the map's icons. Copy this file under another name (an update writes over this one), set
+// "Enabled" to true and restart the game: they show in the legend and in the menu, in a group of their own.
+// Every *.json of this folder is read, by name; 20 categories at most.
+//
+// What belongs to a category - anything one of these lists names:
+//   "Forms"     "Plugin.esp|0x800" or an EditorID of the thing itself (its base form, not one placed in the world)
+//   "Keywords"  its keywords, "VendorItemGem"
+//   "Models"    words in its model's path, "dwemer\\" (a backslash is written twice)
+//   "Names"     words in its name, as the game shows it in your language (letters other than A-Z: in the same case)
+//   "Types"     only things of these types (alone: all of them): Weapon, Ammo, Armor, Misc, Book, Potion, Ingredient,
+//               Scroll, SoulGem, Key, Light, Container, Door, Flora, Activator, Furniture, Static
+// A plant belongs by itself or by the ingredient it gives. The first category that takes a thing has it, and it leaves
+// the mod's own one.
+//
+// How it looks:
+//   "Name"      "Dwemer scrap", or by language: { "en": "Dwemer scrap", "ru": "..." }
+//   "Id"        what the settings know it by (letters and digits); without it the name
+//   "Icon"      a picture of Textures/DetailedMiniMap/icons (without .dds): the mod's, as "valuable", or your own; without
+//               it a star
+//   "Color"     [ red, green, blue ], 0 to 255: the picture is tinted with it
+//   "Size"      0.5 to 2
+//   "Show"      false: hidden until switched on
+{
+    "Enabled": false,
+    "Categories": [
+        {
+            "Id": "RarePlants",
+            "Name": { "en": "Rare plants", "ru": "Редкие растения" },
+            "Color": [ 120, 235, 170 ],
+            "Size": 1.2,
+            "Types": [ "Flora", "Ingredient" ],
+            "Forms": [ "Skyrim.esm|0x0516C8", "Skyrim.esm|0x06AC4A" ]
+        },
+        {
+            "Id": "DwemerScrap",
+            "Name": { "en": "Dwemer scrap", "ru": "Двемерский лом" },
+            "Icon": "material",
+            "Color": [ 255, 205, 120 ],
+            "Types": [ "Misc" ],
+            "Models": [ "clutter\\dwemer" ]
+        }
+    ]
+}

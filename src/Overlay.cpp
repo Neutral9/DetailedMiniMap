@@ -1,5 +1,8 @@
 #include "Overlay.h"
 
+#include "Fonts.h"
+#include "GpuTimer.h"
+
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <thread>
@@ -10,13 +13,32 @@ namespace Overlay
     std::vector<Vertex>& Sprites::Into(void* a_texture)
     {
         // a batch takes what is not textured, and one texture
-        if (batches.empty() || (a_texture && batches.back().texture && batches.back().texture != a_texture)) {
-            batches.emplace_back();
+        const auto fits = [&](const Batch& a_b) {
+            return (!a_texture || !a_b.texture || a_b.texture == a_texture) && a_b.clipped == clipped && (!clipped || std::equal(std::begin(clip), std::end(clip), std::begin(a_b.clip)));
+        };
+        if (batches.empty() || !fits(batches.back())) {
+            auto& b = batches.emplace_back();
+            if (!spare.empty()) {
+                b.vertices = std::move(spare.back());
+                spare.pop_back();
+            }
+            b.clipped = clipped;
+            std::copy(std::begin(clip), std::end(clip), std::begin(b.clip));
         }
         if (a_texture) {
             batches.back().texture = a_texture;
         }
         return batches.back().vertices;
+    }
+
+    void Sprites::Clear()
+    {
+        for (auto& b : batches) {
+            b.vertices.clear();
+            spare.push_back(std::move(b.vertices));
+        }
+        batches.clear();
+        clipped = false;
     }
 
     void Sprites::Quad(void* a_texture, V2 a_p0, V2 a_p1, V2 a_p2, V2 a_p3, float a_u0, float a_v0, float a_u1, float a_v1, Color a_color, float a_mode)
@@ -62,6 +84,34 @@ namespace Overlay
             a_color, 3.0f);
     }
 
+    void Sprites::Ribbon(const std::vector<V2>& a_points, const std::vector<Color>& a_colors, float a_width, bool a_soft)
+    {
+        const auto n = a_points.size();
+        if (n < 2 || a_colors.size() < n) {
+            return;
+        }
+        auto&       out = Into(nullptr);
+        const float h = a_width * 0.5f + (a_soft ? 0.0f : 1.0f), mode = a_soft ? 5.0f : 3.0f;
+        const auto  along = [&](std::size_t a_i) {  // the way from one point to the next
+            const float dx = a_points[a_i + 1].x - a_points[a_i].x, dy = a_points[a_i + 1].y - a_points[a_i].y, len = std::max(std::sqrt(dx * dx + dy * dy), 1e-4f);
+            return V2{ dx / len, dy / len };
+        };
+        Vertex was[2]{};
+        for (std::size_t i = 0; i < n; ++i) {
+            // across the middle of the turn
+            const auto a = along(i > 0 ? i - 1 : 0), b = along(i + 1 < n ? i : n - 2);
+            V2         side{ -(a.y + b.y), a.x + b.x };
+            const float len = std::sqrt(side.x * side.x + side.y * side.y);
+            const float by = len > 0.5f ? h / len * std::min(2.0f / len, 1.1f) : 0.0f;
+            const auto& p = a_points[i];
+            const Vertex now[2]{ { p.x + side.x * by, p.y + side.y * by, 0.0f, -1.0f, a_colors[i], mode }, { p.x - side.x * by, p.y - side.y * by, 0.0f, 1.0f, a_colors[i], mode } };
+            if (i > 0) {
+                out.insert(out.end(), { was[0], now[0], now[1], was[0], now[1], was[1] });
+            }
+            was[0] = now[0], was[1] = now[1];
+        }
+    }
+
     void Sprites::Disc(V2 a_centre, float a_radius, Color a_color)
     {
         const float r = a_radius + 1.0f;
@@ -72,11 +122,15 @@ namespace Overlay
 
     void Sprites::Ring(V2 a_centre, float a_radius, Color a_color, float a_width)
     {
-        const int n = a_radius > 40.0f ? 96 : 32;
+        // one closed band: neighbours share their corners (lines put end to end leave gaps on the outside of every bend)
+        const int   n = a_radius > 40.0f ? 96 : 48;
+        const float h = a_width * 0.5f + 1.0f;  // as a line's: softened over a pixel either side
+        const float inner = std::max(a_radius - h, 0.0f), outer = a_radius + h;
         for (int i = 0; i < n; ++i) {
-            const float a0 = 6.2831853f * i / n, a1 = 6.2831853f * (i + 1) / n;
-            Line({ a_centre.x + std::cos(a0) * a_radius, a_centre.y + std::sin(a0) * a_radius }, { a_centre.x + std::cos(a1) * a_radius, a_centre.y + std::sin(a1) * a_radius },
-                a_color, a_width);
+            const float a0 = 6.2831853f * static_cast<float>(i) / static_cast<float>(n), a1 = 6.2831853f * static_cast<float>((i + 1) % n) / static_cast<float>(n);
+            const float c0 = std::cos(a0), s0 = std::sin(a0), c1 = std::cos(a1), s1 = std::sin(a1);
+            Quad(nullptr, { a_centre.x + c0 * outer, a_centre.y + s0 * outer }, { a_centre.x + c1 * outer, a_centre.y + s1 * outer },
+                { a_centre.x + c1 * inner, a_centre.y + s1 * inner }, { a_centre.x + c0 * inner, a_centre.y + s0 * inner }, 0.0f, -1.0f, 0.0f, 1.0f, a_color, 3.0f);
         }
     }
 
@@ -91,6 +145,122 @@ namespace Overlay
         if (a_texture) {
             Quad(a_texture, a_p0, a_p1, a_p2, a_p3, 0.0f, 0.0f, 1.0f, 1.0f, a_tint, 0.0f);
         }
+    }
+
+    void Sprites::Clip(V2 a_min, V2 a_max)
+    {
+        clipped = true;
+        clip[0] = a_min.x, clip[1] = a_min.y, clip[2] = a_max.x, clip[3] = a_max.y;
+    }
+
+    void Sprites::Unclip()
+    {
+        clipped = false;
+    }
+
+    namespace
+    {
+        // round a rounded rectangle, clockwise from its left side: a point of its edge and the way out of it there
+        struct Edge
+        {
+            Canvas::V2 at, out;
+        };
+
+        std::vector<Edge> RoundEdge(Canvas::V2 a_min, Canvas::V2 a_max, float a_corner)
+        {
+            const float r = std::clamp(a_corner, 0.0f, std::min(a_max.x - a_min.x, a_max.y - a_min.y) * 0.5f);
+            const int   steps = std::clamp(static_cast<int>(std::sqrt(r) * 2.5f), 3, 48);  // a corner's
+            const Canvas::V2  centres[4]{ { a_min.x + r, a_min.y + r }, { a_max.x - r, a_min.y + r }, { a_max.x - r, a_max.y - r }, { a_min.x + r, a_max.y - r } };
+            std::vector<Edge> out;
+            out.reserve(static_cast<std::size_t>(steps + 1) * 4);
+            for (int c = 0; c < 4; ++c) {
+                for (int i = 0; i <= steps; ++i) {
+                    const float a = 3.14159265f + 1.57079633f * (static_cast<float>(c) + static_cast<float>(i) / static_cast<float>(steps));
+                    const Canvas::V2 n{ std::cos(a), std::sin(a) };
+                    out.push_back({ { centres[c].x + n.x * r, centres[c].y + n.y * r }, n });
+                }
+            }
+            return out;
+        }
+    }
+
+    void Sprites::Round(void* a_texture, V2 a_min, V2 a_max, Color a_color, float a_corner, const float (&a_uv)[6])
+    {
+        const float w = a_max.x - a_min.x, h = a_max.y - a_min.y;
+        if (w <= 0.0f || h <= 0.0f) {
+            return;
+        }
+        const auto edge = RoundEdge(a_min, a_max, a_corner);
+        auto&      out = Into(a_texture);
+        const auto vertex = [&](float a_x, float a_y, Color a_col) {
+            const float u = (a_x - a_min.x) / w, v = (a_y - a_min.y) / h;
+            return Vertex{ a_x, a_y, a_uv[0] + a_uv[1] * u + a_uv[2] * v, a_uv[3] + a_uv[4] * u + a_uv[5] * v, a_col, a_texture ? 0.0f : 1.0f };
+        };
+        const auto middle = vertex((a_min.x + a_max.x) * 0.5f, (a_min.y + a_max.y) * 0.5f, a_color);
+        const auto clear = a_color & 0x00FFFFFFu;
+        out.reserve(out.size() + edge.size() * 9);
+        for (std::size_t i = 0; i < edge.size(); ++i) {
+            const auto &a = edge[i], &b = edge[(i + 1) % edge.size()];
+            // whole up to half a pixel inside the edge, faded out half a pixel past it
+            const auto ai = vertex(a.at.x - a.out.x * 0.5f, a.at.y - a.out.y * 0.5f, a_color), bi = vertex(b.at.x - b.out.x * 0.5f, b.at.y - b.out.y * 0.5f, a_color);
+            const auto ao = vertex(a.at.x + a.out.x * 0.5f, a.at.y + a.out.y * 0.5f, clear), bo = vertex(b.at.x + b.out.x * 0.5f, b.at.y + b.out.y * 0.5f, clear);
+            out.insert(out.end(), { middle, ai, bi, ai, ao, bo, ai, bo, bi });
+        }
+    }
+
+    void Sprites::RoundFill(V2 a_min, V2 a_max, Color a_color, float a_corner)
+    {
+        if (a_corner <= 0.5f) {
+            Fill(a_min, a_max, a_color);
+        } else {
+            Round(nullptr, a_min, a_max, a_color, a_corner, { 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f });
+        }
+    }
+
+    void Sprites::RoundImage(void* a_texture, V2 a_min, V2 a_max, Color a_tint, float a_corner, const float (&a_uv)[6])
+    {
+        if (!a_texture) {
+            return;
+        }
+        if (a_corner > 0.5f) {
+            Round(a_texture, a_min, a_max, a_tint, a_corner, a_uv);
+            return;
+        }
+        const auto corner = [&](float a_x, float a_y, float u, float v) {
+            return Vertex{ a_x, a_y, a_uv[0] + a_uv[1] * u + a_uv[2] * v, a_uv[3] + a_uv[4] * u + a_uv[5] * v, a_tint, 0.0f };
+        };
+        const auto a = corner(a_min.x, a_min.y, 0.0f, 0.0f), b = corner(a_max.x, a_min.y, 1.0f, 0.0f), c = corner(a_max.x, a_max.y, 1.0f, 1.0f), d = corner(a_min.x, a_max.y, 0.0f, 1.0f);
+        auto&      out = Into(a_texture);
+        out.insert(out.end(), { a, b, c, a, c, d });
+    }
+
+    void Sprites::RoundOutline(V2 a_min, V2 a_max, Color a_color, float a_corner, float a_width)
+    {
+        if (a_corner <= 0.5f) {
+            Outline(a_min, a_max, a_color, a_width);
+            return;
+        }
+        const auto  edge = RoundEdge(a_min, a_max, a_corner);
+        const float h = a_width * 0.5f + 1.0f;  // as a line's: softened over a pixel either side
+        for (std::size_t i = 0; i < edge.size(); ++i) {
+            const auto &a = edge[i], &b = edge[(i + 1) % edge.size()];
+            Quad(nullptr, { a.at.x + a.out.x * h, a.at.y + a.out.y * h }, { b.at.x + b.out.x * h, b.at.y + b.out.y * h }, { b.at.x - b.out.x * h, b.at.y - b.out.y * h },
+                { a.at.x - a.out.x * h, a.at.y - a.out.y * h }, 0.0f, -1.0f, 0.0f, 1.0f, a_color, 3.0f);
+        }
+    }
+
+    void Sprites::Text(float a_size, V2 a_at, Color a_color, std::string_view a_text)
+    {
+        const auto device = reinterpret_cast<ID3D11Device*>(RE::BSGraphics::Renderer::GetDevice());
+        const auto atlas = device ? Fonts::Texture(device) : nullptr;
+        if (!atlas || (a_color >> 24) == 0) {
+            return;
+        }
+        Fonts::Lay(a_text, a_size, [&](const Fonts::Glyph& a_g, float a_x) {
+            // on whole pixels: a small letter between two is a blur
+            const float x = std::round(a_at.x + a_x + a_g.left), y = std::round(a_at.y + a_g.top);
+            Quad(atlas, { x, y }, { x + a_g.width, y }, { x + a_g.width, y + a_g.height }, { x, y + a_g.height }, a_g.u0, a_g.v0, a_g.u1, a_g.v1, a_color, 4.0f);
+        });
     }
 
     // ---- the renderer
@@ -137,6 +307,11 @@ float4 PS(VOut i) : SV_Target
     float  aa = max(fwidth(d), 1e-4);
     if (i.mode < 0.5) {
         c *= t;
+    } else if (i.mode > 4.5) {
+        float k = saturate(1.0 - d * d);
+        c.a *= k * k;  // a glow
+    } else if (i.mode > 3.5) {
+        c.a *= t.r;  // a letter: how much of the pixel it covers
     } else if (i.mode > 1.5) {
         c.a *= 1.0 - smoothstep(1.0 - aa, 1.0, d);  // a disc's or a line's soft edge
     }
@@ -326,7 +501,7 @@ float4 PS(VOut i) : SV_Target
         StartCompile();
     }
 
-    bool Draw(const std::vector<Batch>& a_batches, float a_w, float a_h, const float (&a_clip)[4])
+    bool Draw(const std::vector<Batch>& a_batches, float a_w, float a_h, GpuNote a_note, bool a_local)
     {
         const auto device = reinterpret_cast<ID3D11Device*>(RE::BSGraphics::Renderer::GetDevice());
         const auto data = RE::BSGraphics::Renderer::GetRendererDataSingleton();
@@ -366,6 +541,8 @@ float4 PS(VOut i) : SV_Target
             return false;
         }
 
+        Fonts::Upload(context);  // the letters not met before
+
         // the vertices, all in one buffer
         std::size_t total = 0;
         for (const auto& b : a_batches) {
@@ -402,15 +579,19 @@ float4 PS(VOut i) : SV_Target
             context->Unmap(r.cb, 0);
         }
 
+        static GpuTimer timer;
+        if (a_note) {
+            timer.Collect(context, a_note);
+        }
         StateBackup backup;
         backup.Save(context);
+        if (a_note) {
+            timer.Begin(device, context, a_local);
+        }
         const float          sx = static_cast<float>(desc.Width) / a_w, sy = static_cast<float>(desc.Height) / a_h;
         const D3D11_VIEWPORT viewport{ 0.0f, 0.0f, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0.0f, 1.0f };
-        const D3D11_RECT     scissor{ static_cast<LONG>(a_clip[0] * sx), static_cast<LONG>(a_clip[1] * sy), static_cast<LONG>(std::ceil(a_clip[2] * sx)),
-                static_cast<LONG>(std::ceil(a_clip[3] * sy)) };
         constexpr UINT       kStride = sizeof(Vertex), kOffset = 0;
         context->RSSetViewports(1, &viewport);
-        context->RSSetScissorRects(1, &scissor);
         context->RSSetState(r.raster);
         context->IASetInputLayout(r.layout);
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -424,11 +605,20 @@ float4 PS(VOut i) : SV_Target
         context->OMSetDepthStencilState(r.depth, 0);
         UINT first = 0;
         for (const auto& b : a_batches) {
+            D3D11_RECT scissor{ 0, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height) };
+            if (b.clipped) {
+                scissor.left = std::max(scissor.left, static_cast<LONG>(b.clip[0] * sx));
+                scissor.top = std::max(scissor.top, static_cast<LONG>(b.clip[1] * sy));
+                scissor.right = std::min(scissor.right, static_cast<LONG>(std::ceil(b.clip[2] * sx)));
+                scissor.bottom = std::min(scissor.bottom, static_cast<LONG>(std::ceil(b.clip[3] * sy)));
+            }
+            context->RSSetScissorRects(1, &scissor);
             auto srv = static_cast<ID3D11ShaderResourceView*>(b.texture);
             context->PSSetShaderResources(0, 1, &srv);
             context->Draw(static_cast<UINT>(b.vertices.size()), first);
             first += static_cast<UINT>(b.vertices.size());
         }
+        timer.End(context);  // (not begun: nothing)
         backup.Restore(context);
         return true;
     }
