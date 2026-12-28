@@ -160,12 +160,35 @@ namespace MiniMap
             return fading;
         }
 
+        // a camera mod has the screen: Photo Mode's global, which Cinematic Conversation Camera raises too while it films
+        // other people's conversations (no menu is open then, and the HUD is only faded inside its movie). The global may
+        // be made late, by a plugin, so it is looked for now and then until it is there
+        bool Filmed()
+        {
+            using Clock = std::chrono::steady_clock;
+            static const RE::TESGlobal* active = nullptr;
+            static Clock::time_point    next{};
+            if (!active) {
+                const auto now = Clock::now();
+                if (now < next) {
+                    return false;
+                }
+                next = now + std::chrono::seconds(2);
+                active = RE::TESForm::LookupByEditorID<RE::TESGlobal>("PhotoMode_IsActive");
+            }
+            if (!active || active->value == 0.0f) {
+                return false;
+            }
+            appear = 0.0f;  // it comes back with a fade
+            return true;
+        }
+
         // the HUD is up: no menu over it, not loading or fading in from black, not hidden (by a scene, the console's tm)
         bool HudShown()
         {
             const auto ui = RE::UI::GetSingleton();
             menuOver = MenuOver();
-            return ui && !ui->GameIsPaused() && !menuOver && ui->IsShowingMenus() && ui->IsMenuOpen(RE::HUDMenu::MENU_NAME) && !Fading(ui);
+            return ui && !ui->GameIsPaused() && !menuOver && ui->IsShowingMenus() && ui->IsMenuOpen(RE::HUDMenu::MENU_NAME) && !Fading(ui) && !Filmed();
         }
 
         // where the camera looks, as a heading (radians, 0 = north, clockwise); the map's turn (a_map) with north up: always 0

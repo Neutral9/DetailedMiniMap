@@ -10,6 +10,7 @@ An SKSE plugin for Skyrim Special Edition / Anniversary Edition: a detailed 3D m
 - Teleport (off by default): on the local map point at a quest's mark, your destination or a beam and press G twice (gamepad: the left stick). Not in combat or while riding; a target past a load door takes you to that door.
 - The path you walked, dotted on both maps (Quests and beams; its length and colour can be set, kept in the save's `.skse` file).
 - Categories of your own: any `*.json` in `SKSE/Plugins/DetailedMiniMap/Categories` (`Example.json` there explains it) adds icons with your name, picture and colour for the things you pick - by form, keyword, model, name or type.
+- The minimap hides while Photo Mode is on or Cinematic Conversation Camera films other people's conversations.
 - The minimap can hide in combat, and items can be shown only with a perk (Treasure Hunter unless you name another); both off by default.
 - Cutaway: inside, what is above the character's head (ceilings, upper floors) is removed.
 - What grows is drawn as simple shapes: every crown and bush as a faceted hull taken from its own leaves (modded trees too), tufts of grass where the ground has it, the game's distant trees past the loaded cells. Each can be switched off (Map look).
