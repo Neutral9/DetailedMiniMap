@@ -20,7 +20,7 @@ namespace Pathing
         float                     height = 0.0f;  // the goal's, or (a loose one) the ground's there
     };
 
-    // main thread, the game's data loaded: the plugins' navmeshes read, on the thread
+    // main thread, a game loaded or begun: the plugins' navmeshes read, on the thread (once; Request does it too)
     void Start();
 
     // main thread: ways from a_from to each of a_to wanted (the last ones stay until the new ones are found)

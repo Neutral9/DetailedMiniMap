@@ -184,6 +184,7 @@ namespace Pathing
         if (a_to.empty() || a_space == 0) {
             return;
         }
+        Start();  // the world entered without a save loaded or a new game (the console's coc from the main menu)
         {
             std::scoped_lock guard(lock);
             hasJob = true;

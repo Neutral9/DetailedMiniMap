@@ -277,6 +277,7 @@ namespace Menu
                     }
 
                     ImGui::SeparatorText(Lang::T(S::SecDebug));
+                    Check(Lang::L(S::MinimapApart).c_str(), m.minimapApart);
                     Check(Lang::L(S::DebugLog).c_str(), m.debugLog);
                     Check(Lang::L(S::DebugColours).c_str(), m.debugColours);
                 },
@@ -286,6 +287,7 @@ namespace Menu
                     m.needItem = d.needItem;
                     m.needItemId = d.needItemId;
                     m.needMapMod = d.needMapMod;
+                    m.minimapApart = d.minimapApart;
                     m.debugLog = d.debugLog;
                     m.debugColours = d.debugColours;
                     RenameTabsSoon();

@@ -285,3 +285,4 @@ TeleportKey = Teletrasporto al segno sotto il cursore (mappa locale)
 TeleportDo = Teletrasportati qui
 TeleportSure = Premi ancora per teletrasportarti
 TeleportNot = Niente teletrasporto in combattimento o a cavallo
+MinimapApart = Disegna la minimappa separatamente dall'HUD del gioco (se non appare)

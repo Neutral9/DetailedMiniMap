@@ -285,3 +285,4 @@ TeleportKey = Zur Markierung unter dem Cursor teleportieren (lokale Karte)
 TeleportDo = Hierher teleportieren
 TeleportSure = Zum Teleportieren noch einmal drücken
 TeleportNot = Kein Teleport im Kampf oder beim Reiten
+MinimapApart = Minikarte getrennt vom HUD des Spiels zeichnen (falls sie nicht erscheint)

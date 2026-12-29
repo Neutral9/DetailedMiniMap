@@ -48,6 +48,8 @@ Why it barely costs FPS:
 
 `SKSE/Plugins/DetailedMiniMap.ini` holds the defaults; the in-game menu (SKSE Menu Framework → Detailed MiniMap) saves into `DetailedMiniMap_User.ini`, which overrides it key by key. The menu has a page for each subject - General, Minimap, Local map, Icons, Quests and beams, Map look, Fog of war, Keys - each with its own reset; General also resets everything.
 
+If the minimap does not show but the local map works, another mod keeps the game's HUD from drawing it. The minimap then turns to a menu of its own after a few seconds; it can be set so for good: General → Diagnostics, or `MinimapApart=1`.
+
 For stutter or flicker reports: turn on the detailed log (menu → General → Diagnostics, or `DebugLog=1`). `DetailedMiniMap.log` then gets every 10 seconds what the map cost (CPU: the update, the drawing and each part of them; GPU: the 3D image, the icons and text), which cells were built again and which shapes came or went, plus the game version, Community Shaders / ENB, uGridsToLoad.
 
 ## Building

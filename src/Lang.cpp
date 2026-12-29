@@ -21,7 +21,7 @@ namespace Lang
             "Books", "Notes", "Drinks", "Scrolls", "KeysPicks", "SoulGems", "Valuables", "Materials2", "Ammo", "Levers", "Traps", "Puzzles", "Workbenches", "Beds", "Shrines", "Gathering", "GroupPeople", "GroupItems", "GroupPlaces", "GroupNature", "GroupQuests",
             "HideInCombat", "RememberView", "SecLegend", "LegendColor", "LegendOpacity", "LegendButton", "LegendText", "LegendSwitch", "MarkKey", "HintMark", "SecTrail", "Trail", "TrailLength",
             "TrailColor", "TrailClear", "TrailClearConfirm", "NeedPerk", "NeedPerkId", "PerkFound", "PerkNotFound", "Portals", "Tables", "Seats", "Fishing", "DigSites", "GroupOwn", "Backdrop", "BackdropNone",
-            "TabFavourites", "FavIntro", "FavMode", "FavOff", "FavRing", "FavOnly", "FavNature", "FavItems", "FavNone", "FavColor", "FavPicked", "FavEmpty", "FavClear", "FavClearConfirm", "FavAll", "FavSearch", "FavAmong", "FavGrows", "FavThings", "FavNotFound", "FavMore", "FavKey", "FavAdd", "FavRemove", "FavSeveral", "Teleport", "TeleportKey", "TeleportDo", "TeleportSure", "TeleportNot" };
+            "TabFavourites", "FavIntro", "FavMode", "FavOff", "FavRing", "FavOnly", "FavNature", "FavItems", "FavNone", "FavColor", "FavPicked", "FavEmpty", "FavClear", "FavClearConfirm", "FavAll", "FavSearch", "FavAmong", "FavGrows", "FavThings", "FavNotFound", "FavMore", "FavKey", "FavAdd", "FavRemove", "FavSeveral", "Teleport", "TeleportKey", "TeleportDo", "TeleportSure", "TeleportNot", "MinimapApart" };
 
         // Data/SKSE/Plugins/DetailedMiniMap/Translations/<code>.txt, in the order of the Language setting
         constexpr const char* kCodes[kLanguages] = { "ru", "en", "fr", "it", "de", "es", "pl", "zh", "ja" };

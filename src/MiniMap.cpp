@@ -191,6 +191,41 @@ namespace MiniMap
             return ui && !ui->GameIsPaused() && !menuOver && ui->IsShowingMenus() && ui->IsMenuOpen(RE::HUDMenu::MENU_NAME) && !Fading(ui) && !Filmed();
         }
 
+        // the minimap is drawn right after the HUD's own movie; where that never comes to us (another mod draws the HUD its
+        // own way, or draws it nowhere we can reach) it is drawn by a menu of ours over the HUD instead: found out by
+        // itself, or set so
+        constexpr std::string_view kHudMenu = "DetailedMiniMap HUD";
+        constexpr float            kUndrawnTime = 3.0f;  // seconds the minimap should have shown and was not drawn
+        std::atomic_bool           ownLayer = false;     // drawn by our menu
+        std::atomic<float>         undrawn = 0.0f;       // main thread adds, the drawing clears it
+        bool                       hudFails = false;     // main thread: found out
+
+        // main thread, each frame the minimap should show
+        void WatchDrawn(float a_dt)
+        {
+            undrawn = undrawn + a_dt;
+            if (undrawn > kUndrawnTime) {
+                static bool told = false;
+                if (!ownLayer) {
+                    logger::warn("minimap: the HUD does not draw it - drawn by a menu of its own from now on");
+                    hudFails = true;
+                } else if (!told) {
+                    logger::warn("minimap: not drawn by its own menu either");
+                    told = true;
+                }
+                undrawn = 0.0f;
+            }
+            ownLayer = hudFails || Settings::Map().minimapApart;
+            const auto ui = RE::UI::GetSingleton();
+            const auto queue = RE::UIMessageQueue::GetSingleton();
+            static float wait = 0.0f;  // asked: a moment for it to open or close
+            wait -= a_dt;
+            if (ui && queue && wait <= 0.0f && ui->IsMenuOpen(kHudMenu) != ownLayer) {
+                queue->AddMessage(kHudMenu, ownLayer ? RE::UI_MESSAGE_TYPE::kShow : RE::UI_MESSAGE_TYPE::kHide, nullptr);
+                wait = 1.0f;
+            }
+        }
+
         // where the camera looks, as a heading (radians, 0 = north, clockwise); the map's turn (a_map) with north up: always 0
         float CameraYaw(RE::PlayerCharacter* a_player, bool a_map = true)
         {
@@ -3817,6 +3852,7 @@ namespace MiniMap
                 std::scoped_lock lock(frameLock);
                 frame = std::make_shared<const Frame>(std::move(next));
             }
+            WatchDrawn(dt);
         }
 
         // ---- drawing (inside the HUD's own drawing; the local map inside its menu's)
@@ -4538,10 +4574,8 @@ namespace MiniMap
                 DrawPerf(sprites, k);
             }
             const MapMesh::TaskTimer sending{ MapMesh::Task::kSend };
-            static int missed = 0;  // in a row (the shaders take a moment to compile)
-            missed = Overlay::Draw(sprites.batches, w, h, Settings::Map().debugLog ? &MapMesh::NoteGpu : nullptr) ? 0 : missed + 1;
-            if (missed == 600) {
-                logger::warn("minimap: the HUD gives nothing to draw to - it cannot show");
+            if (Overlay::Draw(sprites.batches, w, h, Settings::Map().debugLog ? &MapMesh::NoteGpu : nullptr)) {
+                undrawn = 0.0f;  // (not drawn: nothing to draw to, or the shaders still compile)
             }
         }
 
@@ -4589,7 +4623,9 @@ namespace MiniMap
             static void thunk(RE::HUDMenu* a_this)
             {
                 func(a_this);
-                DrawHud();
+                if (!ownLayer) {
+                    DrawHud();
+                }
             }
             static inline REL::Relocation<decltype(thunk)> func;
         };
@@ -4656,6 +4692,29 @@ namespace MiniMap
                     CloseLocal();
                 }
                 return RE::IMenu::ProcessMessage(a_message);
+            }
+        };
+
+        // the minimap's own menu, for where the HUD does not draw it: always there under the others, it takes no input
+        class HudLayer final : public RE::IMenu
+        {
+        public:
+            HudLayer()
+            {
+                using Flag = RE::UI_MENU_FLAGS;
+                menuFlags.set(Flag::kAlwaysOpen, Flag::kRequiresUpdate, Flag::kAllowSaving);
+                depthPriority = 0;
+                inputContext = Context::kNone;
+            }
+
+            static RE::IMenu* Create() { return new HudLayer(); }
+
+            void AdvanceMovie(float, std::uint32_t) override {}
+            void PostDisplay() override
+            {
+                if (ownLayer) {
+                    DrawHud();
+                }
             }
         };
 
@@ -5059,6 +5118,7 @@ namespace MiniMap
         if (const auto ui = RE::UI::GetSingleton()) {
             ui->AddEventSink<RE::MenuOpenCloseEvent>(MenuSink::GetSingleton());
             ui->Register(kLocalMenu, LocalMenu::Create);
+            ui->Register(kHudMenu, HudLayer::Create);
         }
         if (const auto events = RE::ScriptEventSourceHolder::GetSingleton()) {
             events->AddEventSink<RE::TESActivateEvent>(PickSink::GetSingleton());

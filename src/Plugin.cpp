@@ -30,11 +30,13 @@ namespace
     {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
             MapMesh::Prepare();
-            Pathing::Start();
             Overlay::Prepare();
             Menu::Register();
             MiniMap::Register();
         } else if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame || a_msg->type == SKSE::MessagingInterface::kNewGame) {
+            // not at kDataLoaded: other plugins set their hooks then and look for free addresses for them (Integrated Bow's
+            // was reported to find none), and this takes hundreds of MB of those at once
+            Pathing::Start();
             MiniMap::OnGameLoaded();
             MapMesh::ReloadFilter();
         }

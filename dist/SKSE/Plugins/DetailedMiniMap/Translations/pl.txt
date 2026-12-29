@@ -285,3 +285,4 @@ TeleportKey = Teleport do znacznika pod kursorem (mapa lokalna)
 TeleportDo = Teleportuj tutaj
 TeleportSure = Naciśnij ponownie, aby się teleportować
 TeleportNot = Brak teleportu w walce i podczas jazdy
+MinimapApart = Rysuj minimapę osobno od HUD gry (jeśli jej nie widać)

@@ -285,3 +285,4 @@ TeleportKey = Teletransporte a la marca bajo el cursor (mapa local)
 TeleportDo = Teletransportarse aquí
 TeleportSure = Pulsa otra vez para teletransportarte
 TeleportNot = Sin teletransporte en combate ni a caballo
+MinimapApart = Dibujar el minimapa aparte del HUD del juego (si no aparece)

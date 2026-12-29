@@ -285,3 +285,4 @@ TeleportKey = カーソル下のマーカーへテレポート（ローカルマ
 TeleportDo = ここへテレポート
 TeleportSure = もう一度押すとテレポート
 TeleportNot = 戦闘中・騎乗中はテレポートできません
+MinimapApart = ミニマップをゲームのHUDとは別に描画する（表示されない場合）

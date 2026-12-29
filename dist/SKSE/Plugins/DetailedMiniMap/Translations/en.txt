@@ -285,3 +285,4 @@ TeleportKey = Teleport to the mark under the cursor (on the local map)
 TeleportDo = Teleport here
 TeleportSure = Press again to teleport
 TeleportNot = No teleport in combat or while riding
+MinimapApart = Draw the minimap apart from the game's HUD (if it does not show)

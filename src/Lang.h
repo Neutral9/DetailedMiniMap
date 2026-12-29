@@ -294,6 +294,7 @@ namespace Lang
         TeleportDo,
         TeleportSure,
         TeleportNot,
+        MinimapApart,
         kCount
     };
 

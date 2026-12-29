@@ -216,6 +216,7 @@ namespace Settings
             a_f("Map", "ZoneName", m.zoneName);
             a_f("Map", "ShowCleared", m.showCleared);
             a_f("Map", "HideInCombat", m.hideInCombat);
+            a_f("Map", "MinimapApart", m.minimapApart);
             a_f("Map", "ZoneAbove", m.zoneAbove);
             a_f("Map", "ZoneSize", m.zoneSize, 10.0f, 48.0f);
             a_f("Map", "ZoneR", m.zoneColor[0], 0.0f, 1.0f);

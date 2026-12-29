@@ -45,6 +45,7 @@ namespace Settings
         float         zoneColor[3] = { 0.93f, 0.91f, 0.86f };
         bool          showCleared = true;    // "Cleared" under the place's name (the minimap's, the local map's) where the game marks it cleared
         bool          hideInCombat = false;  // the minimap away while the character fights
+        bool          minimapApart = false;  // drawn by a menu of its own, not with the HUD (it turns to that by itself when the HUD does not draw it)
         int           anchor = 1;            // the screen corner the minimap sits in: 0 top left, 1 top right, 2 bottom left, 3 bottom right, 4 the middle
         float         offsetX = 18.0f;       // ...this far from that corner (from the middle: off it, either way) (px at 1080p)
         float         offsetY = 18.0f;
